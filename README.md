@@ -1,16 +1,16 @@
 # 🦅 FalconCore Security Agent
 
-Enterprise-grade cybersecurity threat intelligence agent with cross-platform system tray integration.
+Lightweight endpoint security agent for macOS, Windows and Linux. It watches for crypto-miners, keyloggers, backdoor connections and risky downloads, enforces file-hash DLP rules, and reports to a free [FalconCore](https://falconcore.io) dashboard.
 
 ## 🛡️ Features
 
-- **Real-time Threat Detection**: Advanced threat intelligence from AlienVault OTX
-- **DLP (Data Loss Prevention)**: File quarantine and hash-based detection
-- **Cross-Platform System Tray**: Native GUI integration on Windows, macOS, and Linux
-- **MITRE ATT&CK Framework**: Advanced threat categorization and detection
-- **OpenTelemetry Tracing**: Enterprise observability and monitoring
-- **Automatic Updates**: Self-updating from PyPI
-- **Zero-Configuration**: One-line installation and setup
+- **Threat detection**: known miners and keyloggers, mining-pool command lines, programs running from temp folders, connections to backdoor/C2 ports
+- **DLP**: SHA-256 rules from your dashboard, applied to any file type in the folders you choose, with log / warn / quarantine / block actions
+- **Quarantine with restore**: `falconcore-agent quarantine list | restore <id>`
+- **Low noise**: each finding is reported once (re-alerted after 24 h), hashes are cached
+- **System tray app** on macOS, Windows and Linux, or headless with `--console`
+- **One-shot scans**: `falconcore-agent --once --json`
+- **Update notifications** from PyPI; optional OpenTelemetry tracing
 
 ## 🚀 Quick Installation
 
@@ -26,28 +26,37 @@ Agents 2.1.x can't send a token; set their server URL to `https://falconcore.io/
 
 ## 📊 What It Does
 
-- **🔍 Continuous Monitoring**: Scans system logs, network activity, and file operations
-- **🚨 Threat Alerts**: Real-time notifications for suspicious activities  
-- **📈 Intelligence Gathering**: Connects to threat intelligence feeds
-- **🔐 File Quarantine**: Automatic isolation of detected malicious files
-- **📱 System Tray Interface**: Easy access via system tray menu
-- **☁️ Cloud Reporting**: Centralized threat intelligence dashboard
+Every 5 minutes (configurable) the agent scans the device and sends **new** findings to your dashboard. Each finding is reported once, then again only if it is still present 24 hours later.
+
+| Check | What is flagged | Severity |
+|---|---|---|
+| Crypto-miners | Known miner binaries (xmrig, minerd, ethminer, …) or any process using a `stratum+tcp://` mining pool | High |
+| Keyloggers | Known keylogger binaries | High |
+| Programs running from temp / Downloads | Executables launched from `/tmp`, `%TEMP%`, `~/Downloads` | Medium |
+| Suspicious connections | Established connections to backdoor / C2 / mining-pool ports (4444, 31337, 6667, 3333, …) | Medium–High |
+| Risky downloads | Files in Downloads that this OS will run (`.exe`/`.ps1`/`.js` on Windows, `.jar`/`.command` on macOS) | Low |
+| **DLP** | Any file in your DLP folders whose SHA-256 matches a rule from your dashboard | Rule's severity |
+
+DLP rule actions: `log`, `warn`, `quarantine`, `block` (block = quarantine). Quarantined files are moved to `~/FalconCore/Quarantine` (owner-only permissions) and can be restored.
 
 ## 🎛️ Configuration
 
-The agent automatically creates configuration at:
+The agent creates its config at:
 - **Linux/macOS**: `~/.config/falconcore/agent.json` (mode 600)
-- **Windows**: `%APPDATA%/FalconCore/agent.json`
+- **Windows**: `%APPDATA%\FalconCore\agent.json`
 
 ```json
 {
   "server_url": "https://falconcore.io",
-  "api_key": "auto-generated",
   "scan_interval": 300,
-  "enable_system_tray": true,
-  "auto_update": true
+  "dlp_paths": ["~/Downloads", "~/Desktop", "~/Documents"],
+  "dlp_max_file_mb": 200,
+  "dlp_max_files": 20000,
+  "realert_hours": 24
 }
 ```
+
+`agent_id` / `api_key` are written there on enrollment. File hashes are cached in `agent-state.json` next to it, so unchanged files are not re-read.
 
 ## 🔧 Advanced Usage
 
@@ -56,14 +65,20 @@ The agent automatically creates configuration at:
 ```bash
 falconcore-agent --token TOKEN      # enroll with your dashboard token
 falconcore-agent --console          # run without the system tray
+falconcore-agent --once             # one scan, print findings, exit (add --json for JSON)
 falconcore-agent --server URL       # self-hosted server
 falconcore-agent --config PATH      # alternate config file
 falconcore-agent --version
+
+falconcore-agent quarantine list            # what has been quarantined
+falconcore-agent quarantine restore 6ede6e73   # put a file back (id or 4+ char prefix)
 ```
+
+A restored file is not quarantined again unless its contents change.
 
 Tracing is optional: `pip install "falconcore-agent[tracing]"` and set `FALCONCORE_TRACING=1`.
 
-### **Manual Configuration**
+### **Python**
 
 ```python
 from falconcore_agent import FalconCoreAgent
@@ -75,28 +90,18 @@ if agent.register_agent():
     agent.start_monitoring()  # runs in a background thread
 ```
 
-## 🏢 Enterprise Features
+## 🔒 Security & Privacy
 
-- **Multi-tenant Architecture**: Support for multiple companies/organizations
-- **API Key Management**: Secure authentication and authorization
-- **Compliance Monitoring**: SOX, GDPR, HIPAA compliance checking
-- **Behavioral Analysis**: ML-powered anomaly detection
-- **Dark Web Monitoring**: Breach and credential monitoring
-- **Distributed Tracing**: Full observability with Jaeger/OpenTelemetry
-
-## 🔒 Security
-
-- **Encrypted Communications**: TLS 1.3 for all API communications
-- **Secure Quarantine**: Files quarantined with 700 permissions
-- **API Token Rotation**: Automatic key rotation and management
-- **Zero Trust Architecture**: All communications authenticated and encrypted
+- Talks only to your FalconCore server over HTTPS, authenticated with a per-device API key (stored mode 600).
+- Sends findings (process name/path, remote address, file path and SHA-256), never file contents.
+- Runs as a standard user; no administrator rights needed. On macOS, system-wide network inspection needs root, so without it only your own processes' connections are checked.
+- Update checks query PyPI; updates are only installed when you choose "Install update" in the tray.
 
 ## 📈 Requirements
 
-- **Python**: 3.8+ (automatically managed in system tray installations)
-- **Memory**: 50MB typical usage
-- **Network**: HTTPS outbound for threat intelligence feeds
-- **Permissions**: Standard user (no administrator required)
+- **Python**: 3.8+
+- **OS**: macOS, Windows, Linux
+- **Network**: HTTPS outbound to your FalconCore server
 
 ## 🛠️ Development
 

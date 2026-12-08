@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "falconcore-agent"
-version = "2.2.0"
+version = "2.3.0"
 description = "Enterprise cybersecurity threat intelligence agent with system tray integration"
 readme = "README.md"
 authors = [
@@ -56,6 +56,8 @@ tracing = [
     "opentelemetry-instrumentation-requests>=0.33b0",
 ]
 
+dev = ["pytest>=7", "build", "twine"]
+
 [project.scripts]
 falconcore-agent = "falconcore_agent.main:main"
 falconcore = "falconcore_agent.main:main"
@@ -65,3 +67,5 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 "*" = ["*.json", "*.txt", "*.md"]
+[tool.pytest.ini_options]
+testpaths = ["tests"]

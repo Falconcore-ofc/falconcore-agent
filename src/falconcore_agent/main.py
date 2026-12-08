@@ -6,7 +6,7 @@ Monitors system logs, network activity, and security events
 Runs as a background system tray application with menu interface
 """
 
-__version__ = "2.2.0"
+__version__ = "2.3.0"
 
 DEFAULT_SERVER_URL = "https://falconcore.io"
 
@@ -25,6 +25,15 @@ import uuid
 import psutil
 import platform
 import argparse
+
+try:
+    from .detection import Finding, classify_process, classify_connection, classify_download, _user_dirs
+    from .state import AgentState, walk_files
+    from . import quarantine as quarantine_store
+except ImportError:  # running main.py directly
+    from falconcore_agent.detection import Finding, classify_process, classify_connection, classify_download, _user_dirs
+    from falconcore_agent.state import AgentState, walk_files
+    from falconcore_agent import quarantine as quarantine_store
 
 # Try to import packaging for version comparison, fallback to simple comparison
 try:
@@ -121,6 +130,13 @@ class FalconCoreAgent:
         self.agent_id = self.config.get('agent_id') if same_server and same_account else None
         self.api_key = self.config.get('api_key') if same_server and same_account else None
         self.scan_interval = self.config.get('scan_interval', 300)  # 5 minutes
+        # Folders checked against DLP rules (any file type); Downloads is also checked for risky executables
+        self.dlp_paths = self.config.get('dlp_paths') or ['~/Downloads', '~/Desktop', '~/Documents']
+        self.dlp_max_file_mb = int(self.config.get('dlp_max_file_mb', 200))
+        self.dlp_max_files = int(self.config.get('dlp_max_files', 20000))
+        self.state = AgentState(os.path.join(os.path.dirname(self.config_file), "agent-state.json"),
+                                realert_seconds=int(self.config.get('realert_hours', 24)) * 3600)
+        self.current_findings = []
         self.running = False
         
         # System information
@@ -349,20 +365,16 @@ class FalconCoreAgent:
             return False
 
     def restart_agent(self):
-        """Restart the agent to apply updates"""
+        """Restart the agent (after an update) with the same arguments."""
         try:
             print("🔄 Restarting agent...")
-            # Stop current operations
             self.running = False
-            
-            # On Unix systems, replace current process
-            if hasattr(os, 'execv'):
-                os.execv(sys.executable, [sys.executable] + sys.argv)
-            else:
-                # Fallback for Windows
-                subprocess.Popen([sys.executable] + sys.argv)
-                sys.exit(0)
-                
+            self.state.save()
+            cmd = [sys.executable, "-m", "falconcore_agent"] + sys.argv[1:]
+            if platform.system() == "Windows":
+                subprocess.Popen(cmd, close_fds=True)
+                os._exit(0)
+            os.execv(sys.executable, cmd)
         except Exception as e:
             print(f"❌ Restart failed: {e}")
 
@@ -832,8 +844,11 @@ class FalconCoreAgent:
         if not self.dlp_enabled or not self.dlp_rules:
             return None
             
+        if not file_hash or self.state.is_restored(file_path, file_hash):
+            return None
+        file_hash = file_hash.lower()
         for rule in self.dlp_rules:
-            if rule.get('ruleType') == 'file_hash' and rule.get('ruleValue') == file_hash:
+            if rule.get('ruleType') == 'file_hash' and str(rule.get('ruleValue', '')).strip().lower() == file_hash:
                 action = rule.get('action', 'log').lower()
                 
                 violation = {
@@ -868,7 +883,7 @@ class FalconCoreAgent:
                 
                 # Add enhanced metadata for comprehensive violation reporting
                 violation.update({
-                    'agentVersion': getattr(self, 'current_version', '2.1.0'),
+                    'agentVersion': self.current_version,
                     'osType': self.os_type,
                     'reportedAt': datetime.now().isoformat(),
                     'actionDuration': None  # Could be enhanced to track timing
@@ -908,7 +923,7 @@ class FalconCoreAgent:
                 print(f"⛔ BLOCKING file: {os.path.basename(file_path)}")
                 success, result = self.quarantine_file(file_path, violation_info)
                 if success:
-                    return True, f"File blocked and quarantined: {result}"
+                    return True, result  # quarantine path
                 else:
                     return False, f"Block/quarantine failed: {result}"
                     
@@ -1015,466 +1030,220 @@ class FalconCoreAgent:
             print(f"⚠️  Warning: Could not store failed violation report: {e}")
 
     def analyze_false_positive(self, detection_type, item_name, details):
-        """Analyze if a detection is likely a false positive"""
-        false_positive_indicators = {
-            'process': {
-                # Legitimate software that might trigger alerts
-                'crypto': ['CryptoTokenKit', 'cryptography', 'OpenSSL', 'LibreSSL'],
-                'arturia': ['ArturiaSoftwareCenterAgent', 'ArturiaCenter'],
-                'system': ['authd', 'kernelmanagerd', 'dasd', 'coreauthd'],
-                'development': ['node', 'python', 'java', 'npm', 'gradle'],
-                'browsers': ['Chrome', 'Firefox', 'Safari', 'Edge'],
-                'music_software': ['Logic', 'GarageBand', 'ProTools', 'Ableton']
-            },
-            'network': {
-                'development_ports': [3000, 8000, 8080, 3001, 5000, 9000],
-                'legitimate_services': [22, 80, 443, 993, 995, 587]
-            },
-            'file': {
-                'safe_locations': ['/Applications/', '/System/', '/usr/bin/', '~/Applications/'],
-                'development_files': ['.js', '.py', '.java', '.cpp', '.go', '.rb']
-            }
-        }
-        
-        if detection_type == 'process':
-            name_lower = item_name.lower()
-            
-            # Check for legitimate software patterns
-            for category, patterns in false_positive_indicators['process'].items():
-                for pattern in patterns:
-                    if pattern.lower() in name_lower:
-                        return True, f"Legitimate {category.replace('_', ' ')} software"
-            
-            # Check if it's a signed Apple process
-            if any(sys_indicator in name_lower for sys_indicator in ['apple', 'com.apple', 'system']):
-                return True, "Apple system process"
-                
-            # Check for development tools
-            if any(dev_indicator in name_lower for dev_indicator in ['dev', 'debug', 'test', 'build']):
-                return True, "Development/debugging tool"
-                
-        elif detection_type == 'network':
-            port = details.get('port', 0)
-            
-            # Check for development ports
-            if port in false_positive_indicators['network']['development_ports']:
-                return True, f"Development server (port {port})"
-                
-            # Check for legitimate services
-            if port in false_positive_indicators['network']['legitimate_services']:
-                return True, f"Standard service (port {port})"
-                
-        elif detection_type == 'file':
-            file_path = details.get('path', '')
-            
-            # Check for safe locations
-            for safe_location in false_positive_indicators['file']['safe_locations']:
-                if safe_location in file_path:
-                    return True, f"File in trusted location ({safe_location})"
-        
-        return False, "Potential security concern"
+        """Kept for API compatibility with 2.1/2.2. Detection now uses precise rules
+        (see falconcore_agent.detection), so nothing is reported as a 'false positive'."""
+        return False, "Matched a detection rule"
+
+    def _record_scan_log(self, finding, reported):
+        self.scan_logs.append({
+            'type': {'process': 'Process Detection', 'network': 'Network Detection', 'file': 'File Detection'}.get(finding.kind, 'Detection'),
+            'item': finding.details.get('name') or finding.details.get('remote_addr') or os.path.basename(finding.details.get('path', '') or '') or finding.rule,
+            'status': 'Potential Threat',
+            'reason': finding.title,
+            'details': f"rule={finding.rule} severity={finding.severity}" + ("" if reported else " (already reported)"),
+        })
+        if len(self.scan_logs) > 50:
+            self.scan_logs = self.scan_logs[-50:]
 
     def scan_processes(self):
-        """Scan running processes for threats"""
+        """Scan running processes with precise rules (miner/keylogger names, mining-pool
+        command lines, programs running from temp/Downloads). Returns a list of Findings."""
         with self.tracer.start_as_current_span("scan_processes") as span:
-            try:
-                current_processes = set()
-                suspicious_processes = []
-                process_logs = []
-                total_processes = 0
-                
-                span.set_attribute("scan.component", "process_monitor")
-                
-                for proc in psutil.process_iter(['pid', 'name', 'cmdline', 'cpu_percent']):
-                    total_processes += 1
-                    try:
-                        proc_info = proc.info
-                        proc_name = proc_info['name']
-                        current_processes.add(proc_name)
-                        
-                        # Check for suspicious process names
-                        suspicious_keywords = ['miner', 'crypto', 'botnet', 'keylog', 'trojan']
-                        if any(keyword in proc_name.lower() for keyword in suspicious_keywords):
-                            # Analyze if this is a false positive
-                            is_false_positive, reason = self.analyze_false_positive('process', proc_name, proc_info)
-                            
-                            process_entry = {
-                                'pid': proc_info['pid'],
-                                'name': proc_name,
-                                'cmdline': ' '.join(proc_info['cmdline'] or [])[:100],
-                                'cpu_percent': proc_info['cpu_percent'] or 0,
-                                'is_false_positive': is_false_positive,
-                                'analysis': reason
-                            }
-                            
-                            suspicious_processes.append(process_entry)
-                            
-                            # Add to detailed logs
-                            process_logs.append({
-                                'type': 'Process Detection',
-                                'item': proc_name,
-                                'status': 'False Positive' if is_false_positive else 'Potential Threat',
-                                'reason': reason,
-                                'details': f"PID: {proc_info['pid']}, CPU: {proc_info['cpu_percent'] or 0}%"
-                            })
-                            
-                            if is_false_positive:
-                                self.false_positive_count += 1
-                            else:
-                                self.legitimate_threat_count += 1
-                            
-                    except (psutil.NoSuchProcess, psutil.AccessDenied):
-                        continue
-                
-                # Detect new processes (non-suspicious)
-                new_processes = current_processes - self.known_processes
-                if new_processes:
-                    for new_proc in list(new_processes)[:5]:
-                        process_logs.append({
-                            'type': 'New Process',
-                            'item': new_proc,
-                            'status': 'Normal Activity',
-                            'reason': 'Standard process startup',
-                            'details': 'No suspicious indicators detected'
-                        })
-                    print(f"🔍 New processes detected: {', '.join(list(new_processes)[:5])}")
-                
-                # Add to scan logs for summary report
-                self.scan_logs.extend(process_logs)
-                # Keep only last 50 logs to prevent memory bloat
-                if len(self.scan_logs) > 50:
-                    self.scan_logs = self.scan_logs[-50:]
-                
-                self.known_processes = current_processes
-                
-                # Add metrics to span
-                span.set_attribute("scan.total_processes", total_processes)
-                span.set_attribute("scan.suspicious_processes", len(suspicious_processes))
-                span.set_attribute("scan.new_processes", len(new_processes))
-                span.set_attribute("scan.false_positives", self.false_positive_count)
-                span.set_attribute("scan.legitimate_threats", self.legitimate_threat_count)
-                span.add_event("process_scan_completed", {
-                    "total_processes": total_processes,
-                    "suspicious_count": len(suspicious_processes),
-                    "new_processes": len(new_processes)
-                })
-                
-                return suspicious_processes
-                
-            except Exception as e:
-                print(f"❌ Process scan error: {e}")
-                span.record_exception(e)
-                span.set_status(trace.Status(trace.StatusCode.ERROR, str(e)))
-                return []
+            findings = []
+            current = set()
+            total = 0
+            temp_dirs = _user_dirs()
+            for proc in psutil.process_iter(['pid', 'name', 'exe', 'cmdline', 'cpu_percent']):
+                total += 1
+                try:
+                    info = proc.info
+                    name = info.get('name') or ''
+                    current.add(name)
+                    f = classify_process(name, exe=info.get('exe'), cmdline=info.get('cmdline'),
+                                         pid=info.get('pid'), cpu_percent=info.get('cpu_percent') or 0,
+                                         temp_dirs=temp_dirs)
+                    if f:
+                        findings.append(f)
+                except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                    continue
+            self.known_processes = current
+            span.set_attribute("scan.total_processes", total)
+            span.set_attribute("scan.suspicious_processes", len(findings))
+            return findings
 
     def scan_network(self):
-        """Scan network connections for threats"""
+        """Flag established connections to classic C2 / backdoor / mining-pool ports."""
         with self.tracer.start_as_current_span("scan_network") as span:
+            findings = []
             try:
-                # On macOS, we may need special permissions for network scanning
-                # Try with restricted permissions first
                 connections = psutil.net_connections(kind='inet')
-                suspicious_connections = []
-                total_connections = 0
-                
-                span.set_attribute("scan.component", "network_monitor")
-                
-                for conn in connections:
-                    total_connections += 1
+            except Exception:  # AccessDenied / PermissionError / RuntimeError (macOS proc_pidinfo)
+                # macOS needs root for system-wide sockets; fall back to our own user's processes
+                connections = []
+                for proc in psutil.process_iter(['pid', 'name']):
                     try:
-                        if conn.status == 'ESTABLISHED' and conn.raddr:
-                            # Check for suspicious ports or IPs
-                            remote_port = conn.raddr.port
-                            remote_ip = conn.raddr.ip
-                            
-                            # Common malware ports
-                            suspicious_ports = [6667, 6668, 6669, 8080, 1337, 31337]
-                            if remote_port in suspicious_ports:
-                                suspicious_connections.append({
-                                    'local_addr': f"{conn.laddr.ip}:{conn.laddr.port}",
-                                    'remote_addr': f"{remote_ip}:{remote_port}",
-                                    'status': conn.status,
-                                    'pid': conn.pid if conn.pid else 'unknown'
-                                })
-                    except (psutil.AccessDenied, psutil.NoSuchProcess):
-                        # Skip connections we can't access (common on macOS)
+                        getter = getattr(proc, 'net_connections', None) or proc.connections
+                        for c in getter(kind='inet'):
+                            connections.append((c, proc.pid, proc.info.get('name')))
+                    except Exception:
                         continue
-                
-                # Add metrics to span
-                span.set_attribute("scan.total_connections", total_connections)
-                span.set_attribute("scan.suspicious_connections", len(suspicious_connections))
-                span.add_event("network_scan_completed", {
-                    "total_connections": total_connections,
-                    "suspicious_count": len(suspicious_connections)
-                })
-                
-                return suspicious_connections
-                
-            except psutil.AccessDenied:
-                print("⚠️  Network scan requires elevated permissions on macOS")
-                span.add_event("network_scan_access_denied")
-                return []
-            except Exception as e:
-                print(f"❌ Network scan error: {e}")
-                span.record_exception(e)
-                span.set_status(trace.Status(trace.StatusCode.ERROR, str(e)))
-                return []
+            names = {}
+            for item in connections:
+                conn, pid, pname = item if isinstance(item, tuple) else (item, getattr(item, 'pid', None), None)
+                if conn.status != psutil.CONN_ESTABLISHED or not conn.raddr:
+                    continue
+                if pname is None and pid:
+                    if pid not in names:
+                        try:
+                            names[pid] = psutil.Process(pid).name()
+                        except (psutil.NoSuchProcess, psutil.AccessDenied):
+                            names[pid] = None
+                    pname = names[pid]
+                f = classify_connection(conn.raddr.ip, conn.raddr.port,
+                                        local_port=conn.laddr.port if conn.laddr else None,
+                                        pid=pid, process_name=pname)
+                if f:
+                    findings.append(f)
+            span.set_attribute("scan.total_connections", len(connections))
+            span.set_attribute("scan.suspicious_connections", len(findings))
+            return findings
 
     def scan_files(self):
-        """Scan Downloads folder for potentially malicious files"""
+        """Hash files in the DLP folders (cached by size+mtime), enforce DLP rules on any
+        file type, and flag executable-type downloads. Returns a list of Findings."""
         with self.tracer.start_as_current_span("scan_files") as span:
-            try:
-                downloads_folder = os.path.expanduser("~/Downloads")
-                span.set_attribute("scan.component", "file_monitor")
-                span.set_attribute("scan.directory", downloads_folder)
-                
-                if not os.path.exists(downloads_folder):
-                    span.add_event("downloads_folder_not_found")
-                    return []
-                
-                suspicious_files = []
-                total_files = 0
-                dlp_violations = 0
-                dangerous_extensions = ['.exe', '.scr', '.bat', '.cmd', '.com', '.vbs', '.js']
-                span.set_attribute("scan.dangerous_extensions", len(dangerous_extensions))
-                
-                for file_path in Path(downloads_folder).rglob('*'):
-                    if file_path.is_file():
-                        total_files += 1
-                        file_ext = file_path.suffix.lower()
-                        if file_ext in dangerous_extensions:
-                            file_size = file_path.stat().st_size
-                            file_hash = self.calculate_file_hash(str(file_path))
-                            
-                            # Check for DLP violations
-                            dlp_violation = self.check_dlp_violations(str(file_path), file_hash, "file_scan")
-                            if dlp_violation:
-                                dlp_violations += 1
-                            
-                            suspicious_files.append({
-                                'path': str(file_path),
-                                'size': file_size,
-                                'hash': file_hash,
-                                'extension': file_ext,
-                                'modified': datetime.fromtimestamp(file_path.stat().st_mtime).isoformat(),
-                                'dlp_violation': dlp_violation is not None,
-                                'dlp_action': dlp_violation.get('actionTaken') if dlp_violation else None
-                            })
-                
-                # Add metrics to span
-                span.set_attribute("scan.total_files", total_files)
-                span.set_attribute("scan.suspicious_files", len(suspicious_files))
-                span.set_attribute("scan.dlp_violations", dlp_violations)
-                span.add_event("file_scan_completed", {
-                    "total_files": total_files,
-                    "suspicious_count": len(suspicious_files),
-                    "dlp_violations": dlp_violations
-                })
-                
-                return suspicious_files
-                
-            except Exception as e:
-                print(f"❌ File scan error: {e}")
-                span.record_exception(e)
-                span.set_status(trace.Status(trace.StatusCode.ERROR, str(e)))
-                return []
+            findings = []
+            downloads = os.path.join(os.path.expanduser("~"), "Downloads") + os.sep
+            have_rules = self.dlp_enabled and bool(self.dlp_rules)
+            roots = self.dlp_paths if have_rules else [downloads]
+            seen_paths = set()
+            total = 0
+            for path, st in walk_files(roots, max_size_bytes=self.dlp_max_file_mb * 1024 * 1024,
+                                       max_files=self.dlp_max_files):
+                total += 1
+                seen_paths.add(path)
+                in_downloads = path.startswith(downloads)
+                risky = in_downloads and classify_download(path) is not None
+                if not have_rules and not risky:
+                    continue
+                digest = self.state.hash_for(path, st)
+                if have_rules and digest:
+                    violation = self.check_dlp_violations(path, digest, "file_scan")
+                    if violation:
+                        findings.append(Finding(
+                            "file", "dlp.file_hash",
+                            violation.get('severity', 'medium') if violation.get('severity') in ('low', 'medium', 'high', 'critical') else 'medium',
+                            f"DLP rule '{violation['ruleName']}' matched {os.path.basename(path)} ({violation['actionTaken']})",
+                            f"dlp.file_hash:{path}:{digest}",
+                            {"path": path, "sha256": digest, "rule_id": violation.get('ruleId'),
+                             "action": violation.get('actionTaken'), "action_status": violation.get('actionStatus'),
+                             "quarantine_path": violation.get('quarantinePath')}))
+                        continue
+                if risky:
+                    f = classify_download(path, digest, st.st_size)
+                    if f:
+                        findings.append(f)
+            if total < self.dlp_max_files:
+                self.state.prune_missing(seen_paths)
+            span.set_attribute("scan.total_files", total)
+            span.set_attribute("scan.suspicious_files", len(findings))
+            return findings
 
     def calculate_file_hash(self, file_path):
-        """Calculate SHA256 hash of file"""
-        try:
-            sha256_hash = hashlib.sha256()
-            with open(file_path, "rb") as f:
-                for chunk in iter(lambda: f.read(4096), b""):
-                    sha256_hash.update(chunk)
-            return sha256_hash.hexdigest()
-        except:
-            return None
+        """Calculate SHA256 hash of file (cached)"""
+        return self.state.hash_for(file_path)
+
+    def _finding_log(self, f):
+        level = 'ERROR' if f.severity in ('high', 'critical') else 'WARN' if f.severity == 'medium' else 'INFO'
+        return {
+            'timestamp': datetime.now().isoformat(),
+            'level': level,
+            'check_type': {'process': 'process_monitoring', 'network': 'network_monitoring', 'file': 'file_monitoring'}.get(f.kind, f.kind),
+            'message': f.title,
+            'threat_score': f.score,
+            'details': {**f.details, 'rule': f.rule, 'severity': f.severity},
+        }
 
     def submit_scan_results(self, scan_data):
-        """Submit scan results to server"""
+        """Submit new findings to the server. Returns True if nothing needed sending or the POST succeeded."""
         with self.tracer.start_as_current_span("submit_scan_results") as span:
             try:
-                span.set_attribute("api.operation", "submit_scan_results")
-                span.set_attribute("api.endpoint", f"{self.server_url}/api/agent/logs")
-                
                 if not self.api_key:
-                    print("❌ No API key available for authentication")
-                    span.add_event("api_key_missing")
-                    span.set_status(trace.Status(trace.StatusCode.ERROR, "No API key"))
+                    print("⚠️  Not registered; scan results kept locally")
                     return False
-                
-                # Convert scan data to logs format expected by server
-                logs = []
-                
-                # Limit logs to prevent payload too large errors
-                max_logs_per_type = 20
-                
-                if scan_data.get('processes'):
-                    # Only send the most significant process detections
-                    significant_processes = [p for p in scan_data['processes'] if not p.get('is_false_positive', True)][:max_logs_per_type]
-                    for proc in significant_processes:
-                        logs.append({
-                            'timestamp': datetime.now().isoformat(),
-                            'level': 'WARN',
-                            'check_type': 'process_monitoring',
-                            'message': f"Process detected: {proc['name']}",
-                            'threat_score': 75,
-                            'details': {
-                                'pid': proc['pid'],
-                                'name': proc['name'],
-                                'analysis': proc.get('analysis', 'Unknown')
-                            }
-                        })
-                
-                if scan_data.get('network'):
-                    # Limit network connections to prevent large payloads
-                    for conn in scan_data['network'][:max_logs_per_type]:
-                        logs.append({
-                            'timestamp': datetime.now().isoformat(),
-                            'level': 'WARN',
-                            'check_type': 'network_monitoring',
-                            'message': f"Suspicious network connection: {conn.get('remote_addr', 'unknown')}",
-                            'threat_score': 65,
-                            'details': {
-                                'remote_addr': conn.get('remote_addr', 'unknown'),
-                                'port': conn.get('port', 0),
-                                'status': conn.get('status', 'unknown')
-                            }
-                        })
-                        
-                if scan_data.get('files'):
-                    # Limit file entries to prevent large payloads
-                    for file_item in scan_data['files'][:max_logs_per_type]:
-                        logs.append({
-                            'timestamp': datetime.now().isoformat(),
-                            'level': 'ERROR',
-                            'check_type': 'file_monitoring',
-                            'message': f"Suspicious file detected: {file_item.get('path', 'unknown')}",
-                            'threat_score': 80,
-                            'details': {
-                                'path': file_item.get('path', 'unknown'),
-                                'size': file_item.get('size', 0),
-                                'modified': file_item.get('modified', 'unknown')
-                            }
-                        })
-                
-                # Add summary log entry
-                if logs:
-                    logs.append({
-                        'timestamp': datetime.now().isoformat(),
-                        'level': 'INFO',
-                        'check_type': 'scan_summary',
-                        'message': f"Security scan completed - {len(self.scan_logs)} events analyzed",
-                        'threat_score': 0,
-                        'details': {
-                            'false_positives': self.false_positive_count,
-                            'potential_threats': self.legitimate_threat_count,
-                            'total_events': len(self.scan_logs)
-                        }
-                    })
-                    
+                findings = scan_data.get('new_findings', [])
+                if not findings:
+                    return True
+                logs = [self._finding_log(f) for f in findings[:200]]
                 response = requests.post(
                     f"{self.server_url}/api/agent/logs",
-                    json={
-                        'agent_id': self.agent_id,
-                        'logs': logs
-                    },
+                    json={'agent_id': self.agent_id, 'logs': logs},
                     headers={'x-agent-api-key': self.api_key},
                     timeout=30
                 )
-                
                 span.set_attribute("http.status_code", response.status_code)
                 span.set_attribute("logs.count", len(logs))
-                
                 if response.status_code == 200:
-                    span.add_event("scan_results_submitted")
                     return True
-                else:
-                    print(f"❌ Submit failed: HTTP {response.status_code}")
-                    span.add_event("scan_results_failed", {"status_code": response.status_code})
-                    try:
-                        error_msg = response.json().get('error', 'Unknown error')
-                        print(f"   Error: {error_msg}")
-                    except:
-                        pass
-                    return False
-                    
+                if response.status_code == 401 and self.register_agent(force=True):
+                    return self.submit_scan_results(scan_data)
+                print(f"❌ Submit failed: HTTP {response.status_code}")
+                return False
             except Exception as e:
                 print(f"❌ Submit error: {e}")
                 span.record_exception(e)
-                span.set_status(trace.Status(trace.StatusCode.ERROR, str(e)))
                 return False
 
     def run_security_scan(self):
-        """Run complete security scan"""
+        """Run a full scan; report only findings that are new (or re-alert after 24h)."""
         if self.is_scanning:
-            return
-            
+            return []
         self.is_scanning = True
         self.status = "Scanning..."
-        
         with self.tracer.start_as_current_span("security_scan") as span:
             try:
-                # Add custom attributes to the span
-                span.set_attribute("agent.id", self.agent_id or "unknown")
-                span.set_attribute("host.name", self.hostname)
-                span.set_attribute("scan.type", "full_security_scan")
-                span.set_attribute("scan.start_time", datetime.now().isoformat())
-                
-                print(f"🔍 Starting security scan at {datetime.now()}")
-                
-                # Perform scans with individual spans
-                suspicious_processes = self.scan_processes()
-                suspicious_connections = self.scan_network()
-                suspicious_files = self.scan_files()
-                
-                # Calculate threat count
-                threat_count = len(suspicious_processes) + len(suspicious_connections) + len(suspicious_files)
-                self.threat_count = threat_count
-                
-                # Add metrics to span
-                span.set_attribute("scan.processes_found", len(suspicious_processes))
-                span.set_attribute("scan.connections_found", len(suspicious_connections))
-                span.set_attribute("scan.files_found", len(suspicious_files))
-                span.set_attribute("scan.total_threats", threat_count)
-                
-                # Prepare scan data
-                scan_data = {
-                    'scanTime': datetime.now().isoformat(),
-                    'processes': suspicious_processes,
-                    'network': suspicious_connections,
-                    'files': suspicious_files,
-                    'threatCount': threat_count
-                }
-                
-                # Submit results
-                submit_success = self.submit_scan_results(scan_data)
-                span.set_attribute("scan.submit_success", submit_success)
-                
-                if submit_success:
-                    print(f"✅ Scan completed - {threat_count} threats detected")
-                    span.add_event("scan_completed_successfully")
-                else:
-                    print(f"⚠️  Scan completed - failed to submit results")
-                    span.add_event("scan_submit_failed")
-                
+                print(f"🔍 Starting security scan at {datetime.now():%Y-%m-%d %H:%M:%S}")
+                findings = []
+                for scanner in (self.scan_processes, self.scan_network, self.scan_files):
+                    try:
+                        findings += scanner()
+                    except Exception as e:  # one broken scanner must not stop the others
+                        print(f"⚠️  {scanner.__name__} failed: {e}")
+                        span.record_exception(e)
+                new = self.state.filter_new(findings)
+                new_keys = {f.key for f in new}
+                for f in findings:
+                    self._record_scan_log(f, f.key in new_keys)
+                self.legitimate_threat_count = len(findings)
+                self.current_findings = findings
+                self.threat_count = len(findings)
+
+                submitted = self.submit_scan_results({'new_findings': new})
+                if not submitted:
+                    # put them back so they are retried next scan
+                    for f in new:
+                        self.state.seen.pop(f.key, None)
+                self.state.save()
+
+                for f in new:
+                    print(f"   🚩 [{f.severity.upper()}] {f.title}")
+                print(f"✅ Scan completed - {len(findings)} active findings, {len(new)} new"
+                      + ("" if submitted else " (not yet sent to server)"))
+                span.set_attribute("scan.total_threats", len(findings))
+                span.set_attribute("scan.new_findings", len(new))
+
                 self.last_scan_time = datetime.now().isoformat()
-                self.status = f"Active - {threat_count} threats"
-                
-                # Add alerts for threats
-                if threat_count > 0:
-                    alert = f"⚠️ {threat_count} security threats detected"
-                    if alert not in self.alerts:
-                        self.alerts.append(alert)
-                        if len(self.alerts) > 10:  # Keep last 10 alerts
-                            self.alerts.pop(0)
-                    span.add_event("threats_detected", {"threat_count": threat_count})
-                            
+                self.status = f"Active - {len(findings)} findings" if findings else "Active - all clear"
+                if new:
+                    alert = f"⚠️ {len(new)} new security finding{'s' if len(new) != 1 else ''}"
+                    self.alerts.append(alert)
+                    self.alerts = self.alerts[-10:]
+                return findings
             except Exception as e:
                 print(f"❌ Scan error: {e}")
                 self.status = f"Error: {str(e)[:50]}"
                 span.record_exception(e)
-                span.set_status(trace.Status(trace.StatusCode.ERROR, str(e)))
+                return []
             finally:
                 self.is_scanning = False
 
@@ -1512,58 +1281,22 @@ class FalconCoreAgent:
         print("🛑 Monitoring stopped")
 
     def generate_security_summary(self):
-        """Generate intelligent security summary with false positive analysis"""
-        if not self.scan_logs:
-            return "No recent security activity detected."
-        
-        # Count different types of activity
-        false_positives = sum(1 for log in self.scan_logs if log['status'] == 'False Positive')
-        potential_threats = sum(1 for log in self.scan_logs if log['status'] == 'Potential Threat')
-        normal_activity = sum(1 for log in self.scan_logs if log['status'] == 'Normal Activity')
-        
-        # Generate summary text
-        summary_lines = [
-            "🔍 SECURITY ANALYSIS SUMMARY",
-            "=" * 30,
-            f"Total Events: {len(self.scan_logs)}",
-            f"False Positives: {false_positives} ✅",
-            f"Potential Threats: {potential_threats} ⚠️",
-            f"Normal Activity: {normal_activity} 👍",
-            "",
-            "📋 RECENT ACTIVITY:"
-        ]
-        
-        # Show recent events with analysis
-        recent_logs = self.scan_logs[-10:]  # Last 10 events
-        for log in recent_logs:
-            status_icon = "✅" if log['status'] == 'False Positive' else "⚠️" if log['status'] == 'Potential Threat' else "👍"
-            summary_lines.append(f"{status_icon} {log['type']}: {log['item']}")
-            summary_lines.append(f"   Reason: {log['reason']}")
-            if log['details']:
-                summary_lines.append(f"   Details: {log['details']}")
-            summary_lines.append("")
-        
-        # Add recommendations
-        if false_positives > potential_threats:
-            summary_lines.extend([
-                "💡 ASSESSMENT:",
-                "Your system shows mostly false positives from",
-                "legitimate software. This is normal for active",
-                "development machines with music/creative software."
-            ])
-        elif potential_threats > 0:
-            summary_lines.extend([
-                "⚠️  ASSESSMENT:",
-                f"Found {potential_threats} items requiring attention.",
-                "Review the potential threats above."
-            ])
-        else:
-            summary_lines.extend([
-                "✅ ASSESSMENT:",
-                "All activity appears normal. No threats detected."
-            ])
-        
-        return "\n".join(summary_lines)
+        """Human-readable summary of the current findings (shown in the tray / console)."""
+        if not self.last_scan_time:
+            return "No scan has run yet."
+        findings = sorted(self.current_findings, key=lambda f: -f.score)
+        lines = ["🔍 SECURITY SUMMARY", "=" * 30,
+                 f"Last scan: {self.last_scan_time[:19].replace('T', ' ')}",
+                 f"Active findings: {len(findings)}", ""]
+        if not findings:
+            lines.append("✅ All clear. Nothing suspicious found.")
+            return "\n".join(lines)
+        icons = {"critical": "🛑", "high": "🔴", "medium": "🟠", "low": "🟡"}
+        for f in findings[:15]:
+            lines.append(f"{icons.get(f.severity, '•')} [{f.severity.upper()}] {f.title}")
+        if len(findings) > 15:
+            lines.append(f"... and {len(findings) - 15} more (see your FalconCore dashboard)")
+        return "\n".join(lines)
 
 
 class FalconCoreTrayApp:
@@ -1890,23 +1623,77 @@ OS: {self.agent.os_type} {self.agent.os_version}"""
                 print("\n🛑 Agent stopped")
 
 
+def quarantine_main(argv):
+    """falconcore-agent quarantine list | restore <id> [--to PATH]"""
+    parser = argparse.ArgumentParser(prog="falconcore-agent quarantine",
+                                     description="List or restore files the agent quarantined.")
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--config", help="Path to agent config file")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("list", help="List quarantined files", parents=[common])
+    r = sub.add_parser("restore", help="Move a quarantined file back to where it was", parents=[common])
+    r.add_argument("id", help="Quarantine id (or a unique prefix of 4+ characters) from 'list'")
+    r.add_argument("--to", help="Restore to this path instead of the original location")
+    args = parser.parse_args(argv)
+
+    entries = quarantine_store.load()
+    if args.cmd == "list":
+        if not entries:
+            print("Quarantine is empty.")
+            return 0
+        for qid, m in sorted(entries.items(), key=lambda kv: kv[1].get('quarantined_at', '')):
+            print(f"{qid[:8]}  {m.get('quarantined_at', '')[:19]}  {m.get('rule_name', 'unknown rule')}")
+            print(f"          {m.get('original_path')}")
+        return 0
+
+    config_file = args.config or default_config_path()
+    state = AgentState(os.path.join(os.path.dirname(config_file), "agent-state.json"))
+    ok, msg, _ = quarantine_store.restore(args.id, state=state, dest=args.to)
+    print(("✅ " if ok else "❌ ") + msg)
+    if ok:
+        print("   This file won't be quarantined again unless it changes.")
+    return 0 if ok else 1
+
+
 def main(argv=None):
     """Main entry point"""
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "quarantine":
+        sys.exit(quarantine_main(argv[1:]))
+
     parser = argparse.ArgumentParser(
         prog="falconcore-agent",
-        description="FalconCore Security Agent: endpoint threat intelligence with a system tray app.",
+        description="FalconCore Security Agent: endpoint threat detection and DLP with a system tray app.",
+        epilog="Quarantine: falconcore-agent quarantine list | restore <id>",
     )
     parser.add_argument("server_url", nargs="?", help=argparse.SUPPRESS)  # 2.1.x positional form
     parser.add_argument("--server", help=f"FalconCore server URL (default: saved config or {DEFAULT_SERVER_URL})")
     parser.add_argument("--token", help="Enrollment token from your FalconCore dashboard (links this device to your account)")
     parser.add_argument("--console", action="store_true", help="Run without the system tray")
+    parser.add_argument("--once", action="store_true", help="Run a single scan, print the findings and exit")
+    parser.add_argument("--json", action="store_true", help="With --once: print findings as JSON")
     parser.add_argument("--config", help="Path to agent config file")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     args = parser.parse_args(argv)
+    server_url = args.server or args.server_url
+
+    if args.once:
+        import contextlib
+        # with --json keep stdout clean for the JSON document; progress goes to stderr
+        with contextlib.redirect_stdout(sys.stderr) if args.json else contextlib.nullcontext():
+            agent = FalconCoreAgent(config_file=args.config, server_url=server_url, enroll_token=args.token)
+            registered = agent.register_agent()
+            if registered:
+                agent.fetch_dlp_config()
+            findings = agent.run_security_scan()
+        if args.json:
+            print(json.dumps([f.to_dict() for f in findings], indent=2))
+        elif not findings:
+            print("✅ No findings.")
+        sys.exit(0)
 
     print("🦅 FalconCore Security Agent")
     print("=" * 50)
-    server_url = args.server or args.server_url
     try:
         FalconCoreTrayApp(server_url=server_url, enroll_token=args.token, console=args.console, config_file=args.config)
     except KeyboardInterrupt:
