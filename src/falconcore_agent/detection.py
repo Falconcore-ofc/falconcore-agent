@@ -161,3 +161,57 @@ def classify_download(path, sha256=None, size=None, os_name=None):
                    f"Executable file in Downloads: {os.path.basename(path)}",
                    f"file.risky_download:{path}:{sha256 or ''}",
                    {"path": path, "sha256": sha256, "size": size, "extension": ext})
+
+
+# --------------------------------------------------------------------------- exclusions
+
+def load_ignores(config):
+    """Normalise the user's exclusion settings from the agent config.
+
+    ignore_rules      rule ids, e.g. ["file.risky_download"]
+    ignore_processes  process names, case-insensitive, e.g. ["my-miner-test"]
+    ignore_paths      folder or file paths; findings for files/programs under them are dropped
+    ignore_remote     "ip", "ip:port" or ":port" entries for network findings
+    """
+    config = config or {}
+
+    def norm_list(key):
+        v = config.get(key) or []
+        return [str(x).strip() for x in (v if isinstance(v, (list, tuple)) else [v]) if str(x).strip()]
+
+    paths = []
+    for p in norm_list("ignore_paths"):
+        p = os.path.normcase(os.path.abspath(os.path.expanduser(p)))
+        paths.append(p)
+    return {
+        "rules": {r.lower() for r in norm_list("ignore_rules")},
+        "processes": {p.lower() for p in norm_list("ignore_processes")},
+        "paths": paths,
+        "remote": {r.lower() for r in norm_list("ignore_remote")},
+    }
+
+
+def _under(path, roots):
+    if not path:
+        return False
+    p = os.path.normcase(os.path.abspath(os.path.expanduser(path)))
+    return any(p == r or p.startswith(r.rstrip("\\/") + os.sep) for r in roots)
+
+
+def is_ignored(finding, ignores):
+    """True if the user's exclusions cover this finding."""
+    if not ignores:
+        return False
+    if finding.rule.lower() in ignores["rules"]:
+        return True
+    d = finding.details or {}
+    names = {str(d.get(k) or "").lower() for k in ("name", "process")} - {""}
+    if names & ignores["processes"]:
+        return True
+    if ignores["paths"] and (_under(d.get("path"), ignores["paths"]) or _under(d.get("exe"), ignores["paths"])):
+        return True
+    if finding.kind == "network" and ignores["remote"]:
+        ip, port = str(d.get("remote_ip") or "").lower(), d.get("port")
+        if {ip, f"{ip}:{port}", f":{port}"} & ignores["remote"]:
+            return True
+    return False

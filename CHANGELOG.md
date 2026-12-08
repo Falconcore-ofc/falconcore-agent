@@ -1,5 +1,29 @@
 # Changelog
 
+All notable changes to `falconcore-agent`. Source: https://github.com/Falconcore-ofc/falconcore-agent
+
+## 2.4.0
+
+**New**
+- `falconcore-agent service install | uninstall | status` starts the agent in the background at login, with no admin rights: a LaunchAgent on macOS, a systemd user unit on Linux, and a printed `schtasks` command on Windows.
+- `falconcore-agent status [--offline]` shows the version, config path, enrollment, scan settings, exclusions, quarantine, pending reports and service state. It also checks that the server accepts this device's key, and looks up the latest version on PyPI. The API key is never printed.
+- `falconcore-agent unenroll` removes this device's credentials from the local config.
+- `--once --fail-on SEVERITY` exits with code 2 when any finding is at or above that severity (for CI and cron).
+- Exclusions in the config silence known-good findings: `ignore_rules`, `ignore_processes`, `ignore_paths` and `ignore_remote`. The scan summary says how many findings were excluded.
+
+**Fixed**
+- DLP `log` and `warn` rules sent a violation report on every scan (every 5 minutes) for as long as the file existed. They are now reported once per file and re-alerted after `realert_hours`.
+- DLP reports that failed while offline were saved to `failed_violation_reports.json` but never re-sent. They are now retried after each scan, and a report is dropped after 10 failed attempts.
+- The legacy `alert` DLP action is treated as `warn`. Before, it failed as an unknown action.
+- The `[tracing]` extra didn't work: the deprecated Jaeger exporter failed to import (missing `deprecated` module), so tracing silently stayed off. Tracing now uses OTLP/HTTP (`OTEL_EXPORTER_OTLP_ENDPOINT`), which Jaeger, Tempo and the OpenTelemetry Collector accept. Setting `FALCONCORE_TRACING=1` without the extra installed now prints a message instead of doing nothing.
+- "Install update" now installs exactly the version it announced (`falconcore-agent==X.Y.Z`).
+- The startup banner no longer says "Auto-update system enabled". The agent only checks PyPI and notifies you.
+
+**Changed**
+- Requires Python 3.9 or later. On macOS, Python 3.8 could not install the tray dependency (pyobjc no longer supports it). Tested on Python 3.9 to 3.14.
+- Package metadata: accurate summary, source, issue tracker and changelog links, SPDX license, and Python 3.13 and 3.14 classifiers.
+- The source code is public on GitHub, with tests running in GitHub Actions.
+
 ## 2.3.0
 **Detection rewritten** (new `falconcore_agent.detection` module, unit-tested):
 - No more keyword matching on process names: "crypto"/"miner" substrings flagged system processes (e.g. macOS `CSExattrCryptoService`). Now matches known miner/keylogger binaries as whole words, mining-pool command lines (`stratum+tcp://`), and programs running from temp/Downloads folders.

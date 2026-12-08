@@ -1,49 +1,120 @@
-# 🦅 FalconCore Security Agent
+# FalconCore Security Agent
 
-Lightweight endpoint security agent for macOS, Windows and Linux. It watches for crypto-miners, keyloggers, backdoor connections and risky downloads, enforces file-hash DLP rules, and reports to a free [FalconCore](https://falconcore.io) dashboard.
+[![PyPI](https://img.shields.io/pypi/v/falconcore-agent)](https://pypi.org/project/falconcore-agent/)
+[![Python](https://img.shields.io/pypi/pyversions/falconcore-agent)](https://pypi.org/project/falconcore-agent/)
+[![Tests](https://github.com/Falconcore-ofc/falconcore-agent/actions/workflows/tests.yml/badge.svg)](https://github.com/Falconcore-ofc/falconcore-agent/actions/workflows/tests.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](https://github.com/Falconcore-ofc/falconcore-agent/blob/main/LICENSE)
 
-## 🛡️ Features
+A lightweight endpoint security agent for **macOS, Windows and Linux**. It looks for crypto-miners, keyloggers, connections to backdoor/C2 ports and risky downloads. It also enforces file-hash DLP rules, and reports new findings to a [FalconCore](https://falconcore.io) dashboard that you share with your team.
 
-- **Threat detection**: known miners and keyloggers, mining-pool command lines, programs running from temp folders, connections to backdoor/C2 ports
-- **DLP**: SHA-256 rules from your dashboard, applied to any file type in the folders you choose, with log / warn / quarantine / block actions
-- **Quarantine with restore**: `falconcore-agent quarantine list | restore <id>`
-- **Low noise**: each finding is reported once (re-alerted after 24 h), hashes are cached
-- **System tray app** on macOS, Windows and Linux, or headless with `--console`
-- **One-shot scans**: `falconcore-agent --once --json`
-- **Update notifications** from PyPI; optional OpenTelemetry tracing
+It runs as a system tray app, headless in a terminal, or as a background service that starts at login. No administrator rights are needed.
 
-## 🚀 Quick Installation
+Built by [Modern Logic Labs](https://modernlogiclabs.com). Source: [github.com/Falconcore-ofc/falconcore-agent](https://github.com/Falconcore-ofc/falconcore-agent)
+
+---
+
+## Quick start
 
 ```bash
-pip install falconcore-agent
+pip install falconcore-agent            # or: pipx install falconcore-agent
 
-# link the device to your free dashboard (token from https://falconcore.io/dashboard/agents)
-falconcore-agent --token fce_your_token
+# 1. Sign in at https://falconcore.io and copy the enrollment token
+#    shown on Dashboard → Agents (https://falconcore.io/dashboard/agents)
+# 2. Enroll this device and run one scan
+falconcore-agent --token fce_your_token --once
+
+# 3. Keep it running in the background at login
+falconcore-agent service install
+
+# 4. Check that everything is connected
+falconcore-agent status
 ```
 
-Run without the system tray (servers, services): add `--console`.
-Agents 2.1.x can't send a token; set their server URL to `https://falconcore.io/e/<your-token>` instead.
+Prefer a tray icon? After enrolling, run `falconcore-agent` with no arguments.
 
-## 📊 What It Does
+The free plan covers up to 10 devices per organization. Invite teammates from **Dashboard → Organization**; everyone in the organization sees the same devices and findings.
 
-Every 5 minutes (configurable) the agent scans the device and sends **new** findings to your dashboard. Each finding is reported once, then again only if it is still present 24 hours later.
+## What it detects
+
+The agent scans every 5 minutes by default. It sends a finding to your dashboard the first time it appears, and again only if it's still there 24 hours later.
 
 | Check | What is flagged | Severity |
 |---|---|---|
-| Crypto-miners | Known miner binaries (xmrig, minerd, ethminer, …) or any process using a `stratum+tcp://` mining pool | High |
-| Keyloggers | Known keylogger binaries | High |
-| Programs running from temp / Downloads | Executables launched from `/tmp`, `%TEMP%`, `~/Downloads` | Medium |
-| Suspicious connections | Established connections to backdoor / C2 / mining-pool ports (4444, 31337, 6667, 3333, …) | Medium–High |
-| Risky downloads | Files in Downloads that this OS will run (`.exe`/`.ps1`/`.js` on Windows, `.jar`/`.command` on macOS) | Low |
+| Crypto-miners | Known miner programs (xmrig, minerd, ethminer, t-rex, lolminer, …) matched by whole name, or any process whose command line uses a mining pool (`stratum+tcp://`, `--donate-level`, …) | High |
+| Keyloggers | Known keylogger programs (logkeys, ardamax, refog, …) | High |
+| Programs running from temp or Downloads | Executables started from `/tmp`, `/var/tmp`, `/dev/shm`, `%TEMP%` or `~/Downloads` (system and `/Applications` paths are skipped) | Medium |
+| Suspicious connections | Established connections to classic backdoor, C2 or mining-pool ports: 4444, 1337, 31337, 6666–6669, 3333, 14444, 14433, 5555. Loopback, link-local and multicast addresses are ignored | Medium–High |
+| Risky downloads | Files in Downloads that *this* OS would run: `.exe`, `.ps1`, `.bat`, `.js`, `.msi`, … on Windows; `.jar`, `.command`, `.scpt` on macOS; `.jar`, `.run`, `.AppImage` on Linux | Low |
 | **DLP** | Any file in your DLP folders whose SHA-256 matches a rule from your dashboard | Rule's severity |
 
-DLP rule actions: `log`, `warn`, `quarantine`, `block` (block = quarantine). Quarantined files are moved to `~/FalconCore/Quarantine` (owner-only permissions) and can be restored.
+### What it does not do
 
-## 🎛️ Configuration
+- It is **not antivirus**. It doesn't use malware signature databases or behavioural heuristics, and it doesn't scan memory.
+- It doesn't watch files in real time. Checks run on the scan interval.
+- On macOS without root, the network check only covers connections from your own user's processes.
 
-The agent creates its config at:
-- **Linux/macOS**: `~/.config/falconcore/agent.json` (mode 600)
-- **Windows**: `%APPDATA%\FalconCore\agent.json`
+## DLP rules
+
+Add SHA-256 rules on **Dashboard → Settings & DLP**. The agent fetches them every hour and checks every file type in the folders listed in `dlp_paths` (Downloads, Desktop and Documents by default).
+
+| Action | What happens |
+|---|---|
+| `log` | Reported to the dashboard. The file is left alone. |
+| `warn` | Reported, with a local warning. The file is left alone. |
+| `quarantine` | The file is moved to `~/FalconCore/Quarantine` (owner-only permissions) and reported. |
+| `block` | Same as quarantine. |
+
+`log` and `warn` violations are reported once per file, then again only after the re-alert window (24 hours by default). Reports that fail while you're offline are kept in `~/FalconCore/failed_violation_reports.json` and re-sent automatically. A report that fails 10 times is dropped.
+
+### Quarantine
+
+```bash
+falconcore-agent quarantine list                 # what has been quarantined, with ids
+falconcore-agent quarantine restore 6ede6e73     # put a file back (id or a 4+ character prefix)
+falconcore-agent quarantine restore 6ede6e73 --to ~/Desktop/copy.pdf
+```
+
+Restore checks the file's SHA-256 first. A restored file is not quarantined again unless its contents change.
+
+## Commands
+
+```text
+falconcore-agent                        run with the system tray icon
+falconcore-agent --token TOKEN          enroll this device in your organization
+falconcore-agent --console              run in the terminal without a tray icon
+falconcore-agent --once                 run one scan, print findings and exit
+falconcore-agent --once --json          ...as JSON on stdout (progress goes to stderr)
+falconcore-agent --once --fail-on high  exit code 2 if any finding is high or critical (CI, cron)
+falconcore-agent --server URL           use a self-hosted FalconCore server
+falconcore-agent --config PATH          use another config file
+falconcore-agent --version
+
+falconcore-agent status [--offline]     enrollment, server check, service, quarantine, latest version
+falconcore-agent service install        start in the background at login
+falconcore-agent service uninstall
+falconcore-agent service status
+falconcore-agent quarantine list | restore ID [--to PATH]
+falconcore-agent unenroll               forget this device's credentials
+```
+
+`falconcore` is a shorter alias for `falconcore-agent`.
+
+### Background service
+
+`falconcore-agent service install` runs the agent headless (`--console`) as your user:
+
+- **macOS:** a LaunchAgent at `~/Library/LaunchAgents/io.falconcore.agent.plist`. Logs go to `~/Library/Logs/FalconCore/agent.log`. It restarts if it crashes.
+- **Linux:** a systemd user unit at `~/.config/systemd/user/falconcore-agent.service`. Read logs with `journalctl --user -u falconcore-agent`. To keep it running while you're logged out, run `loginctl enable-linger $USER`.
+- **Windows:** the command prints a `schtasks` line. Run it in a Command Prompt to start the agent at login. The agent doesn't create the scheduled task itself.
+
+Enroll first (`--token`), because the service uses the credentials saved in your config.
+
+## Configuration
+
+The config file is created on first run:
+
+- **macOS / Linux:** `~/.config/falconcore/agent.json` (mode 600)
+- **Windows:** `%APPDATA%\FalconCore\agent.json`
 
 ```json
 {
@@ -52,91 +123,91 @@ The agent creates its config at:
   "dlp_paths": ["~/Downloads", "~/Desktop", "~/Documents"],
   "dlp_max_file_mb": 200,
   "dlp_max_files": 20000,
-  "realert_hours": 24
+  "realert_hours": 24,
+
+  "ignore_rules": ["file.risky_download"],
+  "ignore_processes": ["my-test-miner"],
+  "ignore_paths": ["~/Projects/malware-lab"],
+  "ignore_remote": ["10.0.0.5:4444", ":6667"]
 }
 ```
 
-`agent_id` / `api_key` are written there on enrollment. File hashes are cached in `agent-state.json` next to it, so unchanged files are not re-read.
+| Key | Meaning |
+|---|---|
+| `scan_interval` | Seconds between scans (default 300). |
+| `dlp_paths` | Folders checked against DLP rules. Hidden folders, `node_modules`, `.git`, virtualenvs and caches are skipped. |
+| `dlp_max_file_mb`, `dlp_max_files` | Files larger than this are skipped, and a scan stops after this many files. |
+| `realert_hours` | How long before a finding that is still present is reported again. |
+| `ignore_rules` | Rule ids to silence: `process.miner_name`, `process.miner_cmdline`, `process.keylogger_name`, `process.runs_from_temp`, `network.suspicious_port`, `file.risky_download`, `dlp.file_hash`. |
+| `ignore_processes` | Process names to silence (case-insensitive). |
+| `ignore_paths` | Files or folders to silence, for both file findings and programs running from them. |
+| `ignore_remote` | Network findings to silence: `ip`, `ip:port` or `:port`. |
 
-## 🔧 Advanced Usage
+The agent writes `agent_id` and `api_key` to this file when it enrolls. File hashes are cached in `agent-state.json` in the same folder, keyed by size and modification time, so unchanged files aren't read again.
 
-### **Command Line Options**
+## Privacy: what is sent to the server
 
-```bash
-falconcore-agent --token TOKEN      # enroll with your dashboard token
-falconcore-agent --console          # run without the system tray
-falconcore-agent --once             # one scan, print findings, exit (add --json for JSON)
-falconcore-agent --server URL       # self-hosted server
-falconcore-agent --config PATH      # alternate config file
-falconcore-agent --version
+The agent only talks to your FalconCore server (`https://falconcore.io` unless you pass `--server`) over HTTPS. It authenticates with a per-device API key.
 
-falconcore-agent quarantine list            # what has been quarantined
-falconcore-agent quarantine restore 6ede6e73   # put a file back (id or 4+ char prefix)
-```
+| When | Data sent |
+|---|---|
+| Enrollment | Hostname, MAC address, OS name and version, agent version, enrollment token |
+| After every scan | Status text, number of active findings, time of the last scan |
+| New findings | Rule, severity and a one-line message, plus details: process name, path and PID; remote IP and port; file path, SHA-256 and size |
+| DLP violations | Rule, file path and name, SHA-256, action taken, local username |
+| Hourly | A request for your organization's DLP rules |
 
-A restored file is not quarantined again unless its contents change.
+The agent **never uploads file contents**. Its only other outbound requests are:
 
-Tracing is optional: `pip install "falconcore-agent[tracing]"` and set `FALCONCORE_TRACING=1`.
+- An hourly version check to `pypi.org`. Updates are installed only when you choose **Install update** in the tray, which pins the exact new version with pip.
+- If you opt in with `FALCONCORE_TRACING=1`, OpenTelemetry traces sent to *your own* collector, not to FalconCore (see below).
 
-### **Python**
+## Python API
 
 ```python
 from falconcore_agent import FalconCoreAgent
 
-agent = FalconCoreAgent(enroll_token="fce_your_token")  # server defaults to https://falconcore.io
-agent.scan_interval = 600  # seconds
+agent = FalconCoreAgent(enroll_token="fce_your_token")   # server defaults to https://falconcore.io
 
 if agent.register_agent():
-    agent.start_monitoring()  # runs in a background thread
+    agent.fetch_dlp_config()
+    for finding in agent.run_security_scan():
+        print(finding.severity, finding.title)
 ```
 
-## 🔒 Security & Privacy
-
-- Talks only to your FalconCore server over HTTPS, authenticated with a per-device API key (stored mode 600).
-- Sends findings (process name/path, remote address, file path and SHA-256), never file contents.
-- Runs as a standard user; no administrator rights needed. On macOS, system-wide network inspection needs root, so without it only your own processes' connections are checked.
-- Update checks query PyPI; updates are only installed when you choose "Install update" in the tray.
-
-## 📈 Requirements
-
-- **Python**: 3.8+
-- **OS**: macOS, Windows, Linux
-- **Network**: HTTPS outbound to your FalconCore server
-
-## 🛠️ Development
+## Optional tracing
 
 ```bash
-# Clone repository
+pip install "falconcore-agent[tracing]"
+FALCONCORE_TRACING=1 OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 falconcore-agent --console
+```
+
+Traces are sent over OTLP/HTTP, which Jaeger (1.35 and later), Grafana Tempo and the OpenTelemetry Collector accept. The standard `OTEL_EXPORTER_OTLP_*` environment variables apply.
+
+## Requirements
+
+- Python 3.9 to 3.14.
+- macOS, Windows or Linux.
+- The tray app uses `rumps` on macOS and `pystray` with Pillow elsewhere; both install automatically. On Linux the tray needs a desktop with a system tray. Without one, use `--console` or `service install`.
+- Outbound HTTPS to your FalconCore server.
+
+## Development
+
+```bash
+git clone https://github.com/Falconcore-ofc/falconcore-agent
 cd falconcore-agent
-
-# Install in development mode
+python -m venv .venv && . .venv/bin/activate
 pip install -e ".[dev]"
-
-# Run tests
 pytest
-
-# Build package
 python -m build
 ```
 
-## 📄 License
+The detection rules in `src/falconcore_agent/detection.py` are pure functions, so you can test them without psutil or a network. Bug reports and pull requests are welcome at [GitHub Issues](https://github.com/Falconcore-ofc/falconcore-agent/issues).
 
-MIT License - see LICENSE file for details.
+## Upgrading from 2.1.x
 
-## 🤝 Contributing
+2.1.x agents can't send a token. Either upgrade (`pip install --upgrade falconcore-agent`) and enroll with `--token`, or set their server URL to `https://falconcore.io/e/<your-token>`.
 
-1. Fork the repository
-2. Create a feature branch
-3. Make your changes
-4. Add tests
-5. Submit a pull request
+## License
 
-## 📞 Support
-
-- **Dashboard & docs**: https://falconcore.io/docs/agent
-- **Email**: support@falconcore.io
-- **Enterprise Support**: Contact your FalconCore administrator
-
----
-
-**⚡ Enterprise cybersecurity made simple. Deploy in minutes, protect immediately.**
+MIT. See [LICENSE](https://github.com/Falconcore-ofc/falconcore-agent/blob/main/LICENSE).

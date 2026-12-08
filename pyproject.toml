@@ -1,36 +1,43 @@
 [build-system]
-requires = ["setuptools>=61.0", "wheel"]
+requires = ["setuptools>=77.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "falconcore-agent"
-version = "2.3.0"
-description = "Enterprise cybersecurity threat intelligence agent with system tray integration"
+version = "2.4.0"
+description = "Endpoint security agent for macOS, Windows and Linux: flags crypto-miners, keyloggers, backdoor connections and risky downloads, enforces file-hash DLP rules, and reports to a FalconCore dashboard."
 readme = "README.md"
-authors = [
-    {name = "FalconCore"}
+authors = [{ name = "Modern Logic Labs" }]
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.9"
+keywords = [
+    "security", "endpoint-security", "edr", "dlp", "data-loss-prevention",
+    "cryptominer", "keylogger", "malware-detection", "quarantine", "system-tray",
 ]
-license = {text = "MIT"}
-requires-python = ">=3.8"
-keywords = ["cybersecurity", "threat-intelligence", "security-agent", "system-tray", "malware-detection"]
 classifiers = [
     "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Environment :: MacOS X",
+    "Environment :: Win32 (MS Windows)",
+    "Environment :: X11 Applications",
     "Intended Audience :: System Administrators",
     "Intended Audience :: Information Technology",
+    "Intended Audience :: End Users/Desktop",
     "Topic :: Security",
     "Topic :: System :: Monitoring",
     "Topic :: System :: Systems Administration",
-    "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.8",
+    "Programming Language :: Python :: 3 :: Only",
     "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
-    "Operating System :: OS Independent",
-    "Operating System :: Microsoft :: Windows",
-    "Operating System :: POSIX :: Linux", 
-    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
 ]
 dependencies = [
     "requests>=2.25.0",
@@ -41,22 +48,24 @@ dependencies = [
     "rumps>=0.3.0; platform_system == 'Darwin'",
 ]
 
+[project.optional-dependencies]
+tracing = [
+    "opentelemetry-sdk>=1.20",
+    "opentelemetry-exporter-otlp-proto-http>=1.20",
+    "opentelemetry-instrumentation-requests>=0.41b0",
+]
+# kept so older install commands still work; the tray libraries now install automatically per OS
+gui = ["pystray>=0.19.0", "pillow>=8.0.0"]
+macos = ["rumps>=0.3.0"]
+dev = ["pytest>=7", "build", "twine"]
+
 [project.urls]
 Homepage = "https://falconcore.io"
 Documentation = "https://falconcore.io/docs/agent"
+Source = "https://github.com/Falconcore-ofc/falconcore-agent"
+Issues = "https://github.com/Falconcore-ofc/falconcore-agent/issues"
+Changelog = "https://github.com/Falconcore-ofc/falconcore-agent/blob/main/CHANGELOG.md"
 Dashboard = "https://falconcore.io/dashboard"
-
-[project.optional-dependencies]
-gui = ["pystray>=0.19.0", "pillow>=8.0.0"]
-macos = ["rumps>=0.3.0"]
-tracing = [
-    "opentelemetry-api>=1.12.0",
-    "opentelemetry-sdk>=1.12.0",
-    "opentelemetry-exporter-jaeger-thrift>=1.12.0",
-    "opentelemetry-instrumentation-requests>=0.33b0",
-]
-
-dev = ["pytest>=7", "build", "twine"]
 
 [project.scripts]
 falconcore-agent = "falconcore_agent.main:main"
@@ -65,7 +74,5 @@ falconcore = "falconcore_agent.main:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
-[tool.setuptools.package-data]
-"*" = ["*.json", "*.txt", "*.md"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]

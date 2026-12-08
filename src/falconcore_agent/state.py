@@ -80,6 +80,11 @@ class AgentState:
             del self.seen[k]
         return out
 
+    def recently_reported(self, key, now=None):
+        """True if this finding key was reported less than realert_seconds ago."""
+        entry = self.seen.get(key)
+        return bool(entry) and (now or time.time()) - entry.get("last_reported", 0) < self.realert_seconds
+
     def mark_restored(self, path, sha256):
         self.restored[path] = sha256
         self._dirty = True

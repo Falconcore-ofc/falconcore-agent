@@ -1,8 +1,8 @@
 """
-FalconCore Security Agent - Enterprise Cybersecurity Threat Intelligence
+FalconCore Security Agent: endpoint threat detection and file-hash DLP for macOS, Windows and Linux.
 """
 
-__version__ = "2.3.0"
+__version__ = "2.4.0"
 __author__ = "FalconCore"
 
 from .main import FalconCoreAgent

@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """
-FalconCore Security Agent - Cross-Platform System Tray Version
-Enterprise cybersecurity threat intelligence agent with system tray integration
-Monitors system logs, network activity, and security events
-Runs as a background system tray application with menu interface
+FalconCore Security Agent
+
+Endpoint agent for macOS, Windows and Linux: flags crypto-miners, keyloggers,
+backdoor/C2 connections and risky downloads, enforces file-hash DLP rules, and
+reports new findings to a FalconCore dashboard. Runs as a system tray app or
+headless (--console / background service).
 """
 
-__version__ = "2.3.0"
+__version__ = "2.4.0"
 
 DEFAULT_SERVER_URL = "https://falconcore.io"
 
@@ -27,13 +29,17 @@ import platform
 import argparse
 
 try:
-    from .detection import Finding, classify_process, classify_connection, classify_download, _user_dirs
+    from .detection import (Finding, classify_process, classify_connection, classify_download, _user_dirs,
+                            load_ignores, is_ignored)
     from .state import AgentState, walk_files
     from . import quarantine as quarantine_store
+    from . import service as service_mod
 except ImportError:  # running main.py directly
-    from falconcore_agent.detection import Finding, classify_process, classify_connection, classify_download, _user_dirs
+    from falconcore_agent.detection import (Finding, classify_process, classify_connection, classify_download,
+                                            _user_dirs, load_ignores, is_ignored)
     from falconcore_agent.state import AgentState, walk_files
     from falconcore_agent import quarantine as quarantine_store
+    from falconcore_agent import service as service_mod
 
 # Try to import packaging for version comparison, fallback to simple comparison
 try:
@@ -43,17 +49,16 @@ except ImportError:
     PACKAGING_AVAILABLE = False
     print("⚠️  packaging library not found - using simple version comparison")
 
-# Jaeger Tracing Imports (optional for local development)
+# OpenTelemetry tracing (optional): pip install "falconcore-agent[tracing]", then FALCONCORE_TRACING=1
 try:
     from opentelemetry import trace
     from opentelemetry.sdk.trace import TracerProvider
     from opentelemetry.sdk.trace.export import BatchSpanProcessor
-    from opentelemetry.exporter.jaeger.thrift import JaegerExporter
+    from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
     from opentelemetry.sdk.resources import Resource
     from opentelemetry.instrumentation.requests import RequestsInstrumentor
     OPENTELEMETRY_AVAILABLE = True
 except ImportError:
-    # Tracing is optional: pip install "falconcore-agent[tracing]"
     OPENTELEMETRY_AVAILABLE = False
 
 try:
@@ -136,6 +141,8 @@ class FalconCoreAgent:
         self.dlp_max_files = int(self.config.get('dlp_max_files', 20000))
         self.state = AgentState(os.path.join(os.path.dirname(self.config_file), "agent-state.json"),
                                 realert_seconds=int(self.config.get('realert_hours', 24)) * 3600)
+        self.ignores = load_ignores(self.config)
+        self.ignored_count = 0
         self.current_findings = []
         self.running = False
         
@@ -180,66 +187,46 @@ class FalconCoreAgent:
         self.update_available = False
         self.latest_version = None
         
-        # Initialize Jaeger Tracing
-        self.setup_jaeger_tracing()
+        # Optional OpenTelemetry tracing
+        self.setup_tracing()
         
-        print(f"🦅 FalconCore Agent v{self.current_version} - System Tray Edition")
+        print(f"🦅 FalconCore Agent v{self.current_version}")
         print(f"🖥️  OS: {self.os_type} {self.os_version} ({self.os_arch})")
         print(f"🏠 Host: {self.hostname}")
         print(f"🌐 Server: {self.server_url}")
-        if not isinstance(self.tracer, NoOpTracer):
-            print(f"📊 Jaeger tracing enabled")
-        else:
-            print(f"📊 Running in basic mode (no tracing)")
-        print(f"🔄 Auto-update system enabled")
+        print(f"🔄 Update check: PyPI, hourly (notify only; nothing is installed without your OK)")
 
-    def setup_jaeger_tracing(self):
-        """Initialize Jaeger distributed tracing"""
+    def setup_tracing(self):
+        """Optional OpenTelemetry tracing, off unless FALCONCORE_TRACING=1.
+
+        Spans go over OTLP/HTTP to OTEL_EXPORTER_OTLP_ENDPOINT (default http://localhost:4318),
+        which Jaeger, Grafana Tempo and most collectors accept. Nothing is sent to FalconCore."""
         if not OPENTELEMETRY_AVAILABLE or os.environ.get("FALCONCORE_TRACING") != "1":
+            if os.environ.get("FALCONCORE_TRACING") == "1":
+                print('⚠️  FALCONCORE_TRACING=1 but OpenTelemetry is missing: pip install "falconcore-agent[tracing]"')
             self.tracer = NoOpTracer()
             return
-            
         try:
-            # Configure resource with service information
             resource = Resource.create({
                 "service.name": "falconcore-agent",
                 "service.version": __version__,
-                "deployment.environment": "production",
                 "host.name": self.hostname,
                 "host.arch": self.os_arch,
                 "os.type": self.os_type,
                 "os.version": self.os_version,
-                "agent.id": getattr(self, 'agent_id', 'unknown')
             })
-
-            # Set up the tracer provider
-            trace.set_tracer_provider(TracerProvider(resource=resource))
-            tracer_provider = trace.get_tracer_provider()
-
-            # Configure Jaeger exporter
-            jaeger_exporter = JaegerExporter(
-                agent_host_name=os.environ.get("JAEGER_AGENT_HOST", "localhost"),
-                agent_port=int(os.environ.get("JAEGER_AGENT_PORT", "6831")),
-                collector_endpoint=os.environ.get("JAEGER_COLLECTOR", "http://localhost:14268/api/traces"),
-            )
-
-            # Create and configure span processor
-            span_processor = BatchSpanProcessor(jaeger_exporter)
-            tracer_provider.add_span_processor(span_processor)
-
-            # Get tracer instance
+            provider = TracerProvider(resource=resource)
+            provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter()))  # reads OTEL_EXPORTER_OTLP_* env vars
+            trace.set_tracer_provider(provider)
             self.tracer = trace.get_tracer(__name__)
-            
-            # Instrument HTTP requests automatically
             RequestsInstrumentor().instrument()
-            
-            print("✅ Jaeger tracing configured successfully")
-            
+            endpoint = os.environ.get("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT") or os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4318")
+            print(f"✅ OpenTelemetry tracing on (OTLP to {endpoint})")
         except Exception as e:
-            print(f"⚠️  Warning: Failed to initialize Jaeger tracing: {e}")
-            print("   Continuing without distributed tracing")
-            # Create a no-op tracer if Jaeger fails
+            print(f"⚠️  Tracing disabled: {e}")
             self.tracer = NoOpTracer()
+
+    setup_jaeger_tracing = setup_tracing  # 2.3 name
 
     def check_for_updates(self):
         """Check PyPI for new agent versions"""
@@ -313,8 +300,8 @@ class FalconCoreAgent:
                 
                 # Use pip to upgrade the package
                 result = subprocess.run([
-                    sys.executable, "-m", "pip", "install", 
-                    "--upgrade", "falconcore-agent"
+                    sys.executable, "-m", "pip", "install",
+                    f"falconcore-agent=={self.latest_version}"
                 ], capture_output=True, text=True, timeout=300)
                 
                 span.set_attribute("update.exit_code", result.returncode)
@@ -850,6 +837,14 @@ class FalconCoreAgent:
         for rule in self.dlp_rules:
             if rule.get('ruleType') == 'file_hash' and str(rule.get('ruleValue', '')).strip().lower() == file_hash:
                 action = rule.get('action', 'log').lower()
+                if action == 'alert':  # older dashboards; same meaning as warn
+                    action = 'warn'
+                if action in ('log', 'warn') and self.state.recently_reported(f"dlp.file_hash:{file_path}:{file_hash}"):
+                    # file is still there and was already reported; don't send it again every scan
+                    return {'ruleId': rule.get('id'), 'ruleName': rule.get('description', 'Unknown Rule'),
+                            'filePath': file_path, 'fileHash': file_hash, 'actionTaken': action,
+                            'severity': rule.get('severity', 'medium'), 'actionStatus': 'already_reported',
+                            'quarantinePath': None}
                 
                 violation = {
                     'ruleId': rule.get('id'),
@@ -989,7 +984,7 @@ class FalconCoreAgent:
     def store_failed_violation_report(self, violation):
         """Store failed violation reports locally for potential retry"""
         try:
-            failed_reports_file = os.path.expanduser("~/FalconCore/failed_violation_reports.json")
+            failed_reports_file = self.failed_reports_file()
             
             # Create directory if it doesn't exist
             os.makedirs(os.path.dirname(failed_reports_file), mode=0o700, exist_ok=True)
@@ -1028,6 +1023,51 @@ class FalconCoreAgent:
             
         except Exception as e:
             print(f"⚠️  Warning: Could not store failed violation report: {e}")
+
+    def failed_reports_file(self):
+        return os.path.expanduser("~/FalconCore/failed_violation_reports.json")
+
+    def retry_failed_violation_reports(self, max_retries=10):
+        """Re-send DLP violation reports that failed earlier (e.g. while offline).
+        Reports that keep failing are dropped after max_retries attempts."""
+        path = self.failed_reports_file()
+        if not self.api_key or not os.path.exists(path):
+            return 0
+        try:
+            with open(path) as f:
+                pending = json.load(f)
+        except Exception:
+            return 0
+        if not pending:
+            return 0
+        sent, keep = 0, []
+        for i, entry in enumerate(pending):
+            try:
+                ok = self.report_dlp_violation(entry.get('violation', {}))
+            except Exception:
+                ok = False
+            if ok:
+                sent += 1
+                continue
+            entry['retry_count'] = entry.get('retry_count', 0) + 1
+            if entry['retry_count'] < max_retries:
+                keep.append(entry)
+            if sent == 0:
+                # the first report failed too: server probably unreachable, try the rest next time
+                keep.extend(pending[i + 1:])
+                break
+        try:
+            if keep:
+                with open(path, 'w') as f:
+                    json.dump(keep, f, indent=2)
+                os.chmod(path, 0o600)
+            else:
+                os.remove(path)
+        except Exception as e:
+            print(f"⚠️  Could not update failed reports file: {e}")
+        if sent:
+            print(f"📤 Re-sent {sent} stored DLP violation report{'s' if sent != 1 else ''}")
+        return sent
 
     def analyze_false_positive(self, detection_type, item_name, details):
         """Kept for API compatibility with 2.1/2.2. Detection now uses precise rules
@@ -1210,6 +1250,9 @@ class FalconCoreAgent:
                     except Exception as e:  # one broken scanner must not stop the others
                         print(f"⚠️  {scanner.__name__} failed: {e}")
                         span.record_exception(e)
+                kept = [f for f in findings if not is_ignored(f, self.ignores)]
+                self.ignored_count = len(findings) - len(kept)
+                findings = kept
                 new = self.state.filter_new(findings)
                 new_keys = {f.key for f in new}
                 for f in findings:
@@ -1228,6 +1271,7 @@ class FalconCoreAgent:
                 for f in new:
                     print(f"   🚩 [{f.severity.upper()}] {f.title}")
                 print(f"✅ Scan completed - {len(findings)} active findings, {len(new)} new"
+                      + (f", {self.ignored_count} excluded by your settings" if self.ignored_count else "")
                       + ("" if submitted else " (not yet sent to server)"))
                 span.set_attribute("scan.total_threats", len(findings))
                 span.set_attribute("scan.new_findings", len(new))
@@ -1259,6 +1303,7 @@ class FalconCoreAgent:
                 if not self.is_scanning:
                     self.run_security_scan()
                     self.send_heartbeat()
+                    self.retry_failed_violation_reports()
                     
                     # Check for agent updates (respects hourly interval)
                     self.check_for_updates()
@@ -1655,16 +1700,120 @@ def quarantine_main(argv):
     return 0 if ok else 1
 
 
+def _load_json(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def status_main(argv):
+    """falconcore-agent status: offline summary plus a server and PyPI check."""
+    parser = argparse.ArgumentParser(prog="falconcore-agent status",
+                                     description="Show enrollment, server reachability, service and update status.")
+    parser.add_argument("--config", help="Path to agent config file")
+    parser.add_argument("--offline", action="store_true", help="Don't contact the server or PyPI")
+    args = parser.parse_args(argv)
+    config_file = args.config or default_config_path()
+    cfg = _load_json(config_file) or {}
+    server = (cfg.get("server_url") or DEFAULT_SERVER_URL).rstrip("/")
+    enrolled = bool(cfg.get("agent_id") and cfg.get("api_key"))
+    state = _load_json(os.path.join(os.path.dirname(config_file), "agent-state.json")) or {}
+    q = quarantine_store.load()
+    failed = _load_json(os.path.expanduser("~/FalconCore/failed_violation_reports.json")) or []
+    ign = load_ignores(cfg)
+    n_ign = sum(len(v) for v in ign.values())
+
+    print(f"FalconCore Agent {__version__}  (Python {platform.python_version()}, {platform.system()} {platform.release()})")
+    print(f"Config:     {config_file}" + ("" if os.path.exists(config_file) else "  (not created yet)"))
+    print(f"Server:     {server}")
+    if enrolled:
+        print(f"Enrolled:   yes, agent {cfg['agent_id']}" + (f" since {cfg['registered_at'][:10]}" if cfg.get('registered_at') else ""))
+    else:
+        print("Enrolled:   no. Run: falconcore-agent --token <token from your dashboard>")
+    print(f"Interval:   every {int(cfg.get('scan_interval', 300))}s, DLP folders: {', '.join(cfg.get('dlp_paths') or ['~/Downloads', '~/Desktop', '~/Documents'])}")
+    print(f"Findings:   {len(state.get('seen', {}))} tracked, {len(state.get('hashes', {}))} file hashes cached")
+    print(f"Exclusions: {n_ign or 'none'}")
+    print(f"Quarantine: {len(q)} file{'s' if len(q) != 1 else ''}" + (" (falconcore-agent quarantine list)" if q else ""))
+    if failed:
+        print(f"Pending:    {len(failed)} DLP report{'s' if len(failed) != 1 else ''} waiting to be re-sent")
+    print(f"Service:    {service_mod.status()}")
+
+    ok = True
+    if not args.offline:
+        try:
+            # an empty log batch authenticates the key without changing anything but "last seen"
+            r = requests.post(f"{server}/api/agent/logs", json={"agent_id": cfg.get("agent_id"), "logs": []},
+                              headers={"x-agent-api-key": cfg.get("api_key", "")}, timeout=10)
+            if enrolled and r.status_code == 200:
+                print("Reachable:  yes, agent key accepted")
+            elif r.status_code == 401:
+                print("Reachable:  yes, but " + ("the server rejected this agent's key (re-enroll with --token)" if enrolled else "not enrolled"))
+                ok = not enrolled
+            elif r.status_code == 429:
+                print("Reachable:  rate-limited or challenged (HTTP 429); try again later")
+            else:
+                print(f"Reachable:  unexpected HTTP {r.status_code}")
+                ok = False
+        except requests.RequestException as e:
+            print(f"Reachable:  no ({e.__class__.__name__})")
+            ok = False
+        try:
+            latest = requests.get("https://pypi.org/pypi/falconcore-agent/json", timeout=10).json()["info"]["version"]
+            newer = version.parse(latest) > version.parse(__version__) if PACKAGING_AVAILABLE else latest != __version__
+            print(f"Latest:     {latest}" + ("  (update: pip install --upgrade falconcore-agent)" if newer else "  (up to date)"))
+        except Exception:
+            print("Latest:     unknown (PyPI not reachable)")
+    return 0 if ok else 1
+
+
+def unenroll_main(argv):
+    """Forget this device's agent id and API key (the device stays listed on the dashboard until removed there)."""
+    parser = argparse.ArgumentParser(prog="falconcore-agent unenroll",
+                                     description="Remove this device's credentials from the local config.")
+    parser.add_argument("--config", help="Path to agent config file")
+    args = parser.parse_args(argv)
+    config_file = args.config or default_config_path()
+    cfg = _load_json(config_file)
+    if not cfg or not (cfg.get("agent_id") or cfg.get("api_key") or cfg.get("enroll_token")):
+        print("This device isn't enrolled.")
+        return 0
+    for k in ("agent_id", "api_key", "enroll_token", "registered_at"):
+        cfg.pop(k, None)
+    with open(config_file, "w") as f:
+        json.dump(cfg, f, indent=2)
+    print("✅ Credentials removed. Remove the device from your dashboard too if you no longer need its history.")
+    if service_mod.status() not in ("not installed", "unsupported"):
+        print("   The background service is still installed: falconcore-agent service uninstall")
+    return 0
+
+
+SEVERITY_ORDER = ["low", "medium", "high", "critical"]
+
+
 def main(argv=None):
     """Main entry point"""
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv and argv[0] == "quarantine":
         sys.exit(quarantine_main(argv[1:]))
+    if argv and argv[0] == "status":
+        sys.exit(status_main(argv[1:]))
+    if argv and argv[0] == "unenroll":
+        sys.exit(unenroll_main(argv[1:]))
+    if argv and argv[0] == "service":
+        sys.exit(service_mod.main(argv[1:]))
 
     parser = argparse.ArgumentParser(
         prog="falconcore-agent",
-        description="FalconCore Security Agent: endpoint threat detection and DLP with a system tray app.",
-        epilog="Quarantine: falconcore-agent quarantine list | restore <id>",
+        description="FalconCore Security Agent: endpoint threat detection and file-hash DLP, reporting to a FalconCore dashboard.",
+        epilog=("More commands:\n"
+                "  falconcore-agent status                   enrollment, server and service check\n"
+                "  falconcore-agent service install          start in the background at login\n"
+                "  falconcore-agent quarantine list|restore  manage quarantined files\n"
+                "  falconcore-agent unenroll                 forget this device's credentials\n\n"
+                "Docs: https://github.com/Falconcore-ofc/falconcore-agent"),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("server_url", nargs="?", help=argparse.SUPPRESS)  # 2.1.x positional form
     parser.add_argument("--server", help=f"FalconCore server URL (default: saved config or {DEFAULT_SERVER_URL})")
@@ -1672,6 +1821,8 @@ def main(argv=None):
     parser.add_argument("--console", action="store_true", help="Run without the system tray")
     parser.add_argument("--once", action="store_true", help="Run a single scan, print the findings and exit")
     parser.add_argument("--json", action="store_true", help="With --once: print findings as JSON")
+    parser.add_argument("--fail-on", choices=SEVERITY_ORDER, metavar="SEVERITY",
+                        help="With --once: exit with code 2 if any finding is at least this severity (low|medium|high|critical)")
     parser.add_argument("--config", help="Path to agent config file")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     args = parser.parse_args(argv)
@@ -1690,6 +1841,10 @@ def main(argv=None):
             print(json.dumps([f.to_dict() for f in findings], indent=2))
         elif not findings:
             print("✅ No findings.")
+        if args.fail_on:
+            floor = SEVERITY_ORDER.index(args.fail_on)
+            if any(SEVERITY_ORDER.index(f.severity) >= floor for f in findings if f.severity in SEVERITY_ORDER):
+                sys.exit(2)
         sys.exit(0)
 
     print("🦅 FalconCore Security Agent")
