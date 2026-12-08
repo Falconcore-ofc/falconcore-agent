@@ -15,37 +15,14 @@ Enterprise-grade cybersecurity threat intelligence agent with cross-platform sys
 ## 🚀 Quick Installation
 
 ```bash
-# Install FalconCore Agent
 pip install falconcore-agent
 
-# Run the agent
-falconcore-agent
+# link the device to your free dashboard (token from https://falconcore.io/dashboard/agents)
+falconcore-agent --token fce_your_token
 ```
 
-## 🖥️ System Tray Installation
-
-### **One-Line Universal Installer**
-
-```bash
-curl -fsSL https://your-server.url/install | bash
-```
-
-### **Platform-Specific Installation**
-
-**Linux:**
-```bash
-curl -fsSL https://your-server.url/api/agent/install/linux | bash
-```
-
-**macOS:**
-```bash
-curl -fsSL https://your-server.url/api/agent/install/macos | bash
-```
-
-**Windows PowerShell:**
-```powershell
-Invoke-WebRequest -Uri 'https://your-server.url/api/agent/install/windows' -OutFile 'install.bat'; .\install.bat
-```
+Run without the system tray (servers, services): add `--console`.
+Agents 2.1.x can't send a token; set their server URL to `https://falconcore.io/e/<your-token>` instead.
 
 ## 📊 What It Does
 
@@ -59,12 +36,12 @@ Invoke-WebRequest -Uri 'https://your-server.url/api/agent/install/windows' -OutF
 ## 🎛️ Configuration
 
 The agent automatically creates configuration at:
-- **Linux/macOS**: `~/.config/falconcore/agent.json`
+- **Linux/macOS**: `~/.config/falconcore/agent.json` (mode 600)
 - **Windows**: `%APPDATA%/FalconCore/agent.json`
 
 ```json
 {
-  "server_url": "https://your-falconcore-server.com",
+  "server_url": "https://falconcore.io",
   "api_key": "auto-generated",
   "scan_interval": 300,
   "enable_system_tray": true,
@@ -77,18 +54,14 @@ The agent automatically creates configuration at:
 ### **Command Line Options**
 
 ```bash
-# Run in console mode (no system tray)
-falconcore-agent --console
-
-# Custom server URL
-falconcore-agent --server https://your-server.com
-
-# Debug mode with verbose logging
-falconcore-agent --debug
-
-# Test mode (no actual monitoring)
-falconcore-agent --test-mode
+falconcore-agent --token TOKEN      # enroll with your dashboard token
+falconcore-agent --console          # run without the system tray
+falconcore-agent --server URL       # self-hosted server
+falconcore-agent --config PATH      # alternate config file
+falconcore-agent --version
 ```
+
+Tracing is optional: `pip install "falconcore-agent[tracing]"` and set `FALCONCORE_TRACING=1`.
 
 ### **Manual Configuration**
 
@@ -133,7 +106,6 @@ agent.start_monitoring()
 
 ```bash
 # Clone repository
-git clone https://github.com/yourusername/falconcore-agent
 cd falconcore-agent
 
 # Install in development mode
@@ -160,8 +132,8 @@ MIT License - see LICENSE file for details.
 
 ## 📞 Support
 
-- **Documentation**: [GitHub Repository](https://github.com/yourusername/falconcore-agent)
-- **Issues**: [Bug Tracker](https://github.com/yourusername/falconcore-agent/issues)
+- **Dashboard & docs**: https://falconcore.io/docs/agent
+- **Email**: support@falconcore.io
 - **Enterprise Support**: Contact your FalconCore administrator
 
 ---

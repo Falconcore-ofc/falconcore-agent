@@ -6,7 +6,9 @@ Monitors system logs, network activity, and security events
 Runs as a background system tray application with menu interface
 """
 
-__version__ = "2.1.0"
+__version__ = "2.2.0"
+
+DEFAULT_SERVER_URL = "https://falconcore.io"
 
 import os
 import sys
@@ -22,6 +24,7 @@ from pathlib import Path
 import uuid
 import psutil
 import platform
+import argparse
 
 # Try to import packaging for version comparison, fallback to simple comparison
 try:
@@ -40,38 +43,9 @@ try:
     from opentelemetry.sdk.resources import Resource
     from opentelemetry.instrumentation.requests import RequestsInstrumentor
     OPENTELEMETRY_AVAILABLE = True
-except ImportError as e:
-    print(f"⚠️  OpenTelemetry/Jaeger not available: {e}")
-    print("   Agent will run without distributed tracing")
+except ImportError:
+    # Tracing is optional: pip install "falconcore-agent[tracing]"
     OPENTELEMETRY_AVAILABLE = False
-    
-    # Create minimal trace module for compatibility
-    class NoOpTracer:
-        def start_as_current_span(self, name):
-            return NoOpSpan()
-    
-    class NoOpSpan:
-        def __enter__(self):
-            return self
-        def __exit__(self, *args):
-            pass
-        def set_attribute(self, key, value):
-            pass
-        def add_event(self, name, attributes=None):
-            pass
-        def record_exception(self, exception):
-            pass
-        def set_status(self, status):
-            pass
-    
-    class NoOpTrace:
-        def NoOpTracer(self):
-            return NoOpTracer()
-        def Status(self, code, message=None):
-            return None
-        StatusCode = type('StatusCode', (), {'ERROR': 'ERROR', 'OK': 'OK'})
-    
-    trace = NoOpTrace()
 
 try:
     import rumps
@@ -94,13 +68,58 @@ try:
 except ImportError:
     TKINTER_AVAILABLE = False
 
+# Minimal no-op tracing, used when OpenTelemetry is missing or tracing is disabled
+# Create minimal trace module for compatibility
+class NoOpTracer:
+    def start_as_current_span(self, name):
+        return NoOpSpan()
+
+class NoOpSpan:
+    def __enter__(self):
+        return self
+    def __exit__(self, *args):
+        pass
+    def set_attribute(self, key, value):
+        pass
+    def add_event(self, name, attributes=None):
+        pass
+    def record_exception(self, exception):
+        pass
+    def set_status(self, status):
+        pass
+
+class NoOpTrace:
+    def NoOpTracer(self):
+        return NoOpTracer()
+    def Status(self, code, message=None):
+        return None
+    StatusCode = type('StatusCode', (), {'ERROR': 'ERROR', 'OK': 'OK'})
+
+
+if not OPENTELEMETRY_AVAILABLE:
+    trace = NoOpTrace()
+
+
+def default_config_path():
+    """Per-user config location: ~/.config/falconcore/agent.json or %APPDATA%\\FalconCore\\agent.json"""
+    if platform.system() == "Windows":
+        base = os.environ.get("APPDATA", os.path.expanduser("~"))
+        return os.path.join(base, "FalconCore", "agent.json")
+    return os.path.join(os.path.expanduser("~"), ".config", "falconcore", "agent.json")
+
+
 class FalconCoreAgent:
-    def __init__(self, config_file="falconcore-agent.json"):
-        self.config_file = config_file
+    def __init__(self, config_file=None, server_url=None, enroll_token=None):
+        self.config_file = config_file or default_config_path()
+        self._migrate_legacy_config()
         self.config = self.load_config()
-        self.agent_id = self.config.get('agent_id')
-        self.api_key = self.config.get('api_key')
-        self.server_url = self.config.get('server_url', 'http://localhost:5000')
+        self.server_url = (server_url or self.config.get('server_url') or DEFAULT_SERVER_URL).rstrip('/')
+        self.enroll_token = enroll_token or self.config.get('enroll_token')
+        # Credentials are only valid for the server (and account) that issued them
+        same_server = self.config.get('server_url', '').rstrip('/') == self.server_url
+        same_account = not enroll_token or enroll_token == self.config.get('enroll_token')
+        self.agent_id = self.config.get('agent_id') if same_server and same_account else None
+        self.api_key = self.config.get('api_key') if same_server and same_account else None
         self.scan_interval = self.config.get('scan_interval', 300)  # 5 minutes
         self.running = False
         
@@ -151,7 +170,8 @@ class FalconCoreAgent:
         print(f"🦅 FalconCore Agent v{self.current_version} - System Tray Edition")
         print(f"🖥️  OS: {self.os_type} {self.os_version} ({self.os_arch})")
         print(f"🏠 Host: {self.hostname}")
-        if OPENTELEMETRY_AVAILABLE:
+        print(f"🌐 Server: {self.server_url}")
+        if not isinstance(self.tracer, NoOpTracer):
             print(f"📊 Jaeger tracing enabled")
         else:
             print(f"📊 Running in basic mode (no tracing)")
@@ -159,8 +179,7 @@ class FalconCoreAgent:
 
     def setup_jaeger_tracing(self):
         """Initialize Jaeger distributed tracing"""
-        if not OPENTELEMETRY_AVAILABLE:
-            print("⚠️  Skipping Jaeger tracing - OpenTelemetry not available")
+        if not OPENTELEMETRY_AVAILABLE or os.environ.get("FALCONCORE_TRACING") != "1":
             self.tracer = NoOpTracer()
             return
             
@@ -168,7 +187,7 @@ class FalconCoreAgent:
             # Configure resource with service information
             resource = Resource.create({
                 "service.name": "falconcore-agent",
-                "service.version": "2.1.0",
+                "service.version": __version__,
                 "deployment.environment": "production",
                 "host.name": self.hostname,
                 "host.arch": self.os_arch,
@@ -183,9 +202,9 @@ class FalconCoreAgent:
 
             # Configure Jaeger exporter
             jaeger_exporter = JaegerExporter(
-                agent_host_name="localhost",
-                agent_port=6831,
-                collector_endpoint="http://localhost:14268/api/traces",
+                agent_host_name=os.environ.get("JAEGER_AGENT_HOST", "localhost"),
+                agent_port=int(os.environ.get("JAEGER_AGENT_PORT", "6831")),
+                collector_endpoint=os.environ.get("JAEGER_COLLECTOR", "http://localhost:14268/api/traces"),
             )
 
             # Create and configure span processor
@@ -347,6 +366,18 @@ class FalconCoreAgent:
         except Exception as e:
             print(f"❌ Restart failed: {e}")
 
+    def _migrate_legacy_config(self):
+        """2.1.x wrote falconcore-agent.json in the working directory; move it to the per-user path."""
+        legacy = os.path.abspath("falconcore-agent.json")
+        if not os.path.exists(self.config_file) and os.path.exists(legacy):
+            try:
+                os.makedirs(os.path.dirname(self.config_file), exist_ok=True)
+                with open(legacy) as src, open(self.config_file, "w") as dst:
+                    dst.write(src.read())
+                print(f"ℹ️  Migrated config to {self.config_file}")
+            except Exception as e:
+                print(f"⚠️  Could not migrate legacy config: {e}")
+
     def load_config(self):
         """Load agent configuration from file"""
         if os.path.exists(self.config_file):
@@ -361,8 +392,13 @@ class FalconCoreAgent:
     def save_config(self):
         """Save agent configuration to file"""
         try:
+            os.makedirs(os.path.dirname(self.config_file), exist_ok=True)
             with open(self.config_file, 'w') as f:
                 json.dump(self.config, f, indent=2)
+            try:
+                os.chmod(self.config_file, 0o600)  # contains the agent API key
+            except Exception:
+                pass
         except Exception as e:
             print(f"Error saving config: {e}")
 
@@ -673,18 +709,24 @@ class FalconCoreAgent:
                 span.set_status(trace.Status(trace.StatusCode.ERROR, str(e)))
                 return False, error_msg
 
-    def register_agent(self):
-        """Register agent with FalconCore server"""
+    def register_agent(self, force=False):
+        """Register agent with FalconCore server (once; credentials are reused on restart)"""
+        if self.agent_id and self.api_key and not force:
+            print(f"✅ Using existing registration (ID: {self.agent_id})")
+            return True
         try:
             # The server generates its own agent_id, so we don't send one
+            headers = {'x-enroll-token': self.enroll_token} if self.enroll_token else {}
             response = requests.post(
                 f"{self.server_url}/api/agent/register",
                 json={
                     'hostname': self.hostname,
                     'mac_address': self.mac_address,
                     'os_version': f"{self.os_type} {self.os_version}",
-                    'agent_version': '2.1-systray'
+                    'agent_version': __version__,
+                    'enroll_token': self.enroll_token,
                 },
+                headers=headers,
                 timeout=30
             )
             
@@ -698,6 +740,7 @@ class FalconCoreAgent:
                     'agent_id': self.agent_id,
                     'api_key': self.api_key,
                     'server_url': self.server_url,
+                    'enroll_token': self.enroll_token,
                     'registered_at': datetime.now().isoformat()
                 })
                 self.save_config()
@@ -740,6 +783,9 @@ class FalconCoreAgent:
                 
                 span.set_attribute("http.status_code", response.status_code)
                 success = response.status_code == 200
+                if response.status_code == 401:
+                    print("⚠️  Server rejected agent key; re-registering")
+                    self.register_agent(force=True)
                 
                 if success:
                     span.add_event("heartbeat_sent_successfully")
@@ -760,6 +806,7 @@ class FalconCoreAgent:
         try:
             response = requests.get(
                 f"{self.server_url}/api/agent/dlp/config",
+                headers={'x-agent-api-key': self.api_key} if self.api_key else {},
                 timeout=10
             )
             
@@ -1522,8 +1569,11 @@ class FalconCoreAgent:
 class FalconCoreTrayApp:
     """System tray application wrapper"""
     
-    def __init__(self):
-        self.agent = FalconCoreAgent()
+    def __init__(self, server_url=None, enroll_token=None, console=False, config_file=None):
+        self.agent = FalconCoreAgent(config_file=config_file, server_url=server_url, enroll_token=enroll_token)
+        if console:
+            self.run_console_mode()
+            return
         
         # Initialize system tray based on platform and available libraries
         self.os_system = platform.system()
@@ -1650,7 +1700,7 @@ class FalconCoreTrayApp:
 
         def open_dashboard(icon, item):
             import webbrowser
-            dashboard_url = f"{self.agent.server_url}"
+            dashboard_url = f"{self.agent.server_url}/dashboard"
             try:
                 webbrowser.open(dashboard_url)
             except:
@@ -1812,6 +1862,10 @@ OS: {self.agent.os_type} {self.agent.os_version}"""
             self.agent.start_monitoring()
             
             try:
+                if not sys.stdin or not sys.stdin.isatty():
+                    # Headless (service / launchd / systemd): just keep monitoring
+                    while True:
+                        time.sleep(3600)
                 while True:
                     command = input("\nCommands: [s]can, [q]uit, [status]: ").strip().lower()
                     
@@ -1836,24 +1890,27 @@ OS: {self.agent.os_type} {self.agent.os_version}"""
                 print("\n🛑 Agent stopped")
 
 
-def main():
+def main(argv=None):
     """Main entry point"""
-    print("🦅 FalconCore Security Agent - System Tray Edition")
+    parser = argparse.ArgumentParser(
+        prog="falconcore-agent",
+        description="FalconCore Security Agent: endpoint threat intelligence with a system tray app.",
+    )
+    parser.add_argument("server_url", nargs="?", help=argparse.SUPPRESS)  # 2.1.x positional form
+    parser.add_argument("--server", help=f"FalconCore server URL (default: saved config or {DEFAULT_SERVER_URL})")
+    parser.add_argument("--token", help="Enrollment token from your FalconCore dashboard (links this device to your account)")
+    parser.add_argument("--console", action="store_true", help="Run without the system tray")
+    parser.add_argument("--config", help="Path to agent config file")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    args = parser.parse_args(argv)
+
+    print("🦅 FalconCore Security Agent")
     print("=" * 50)
-    
-    if len(sys.argv) > 1:
-        server_url = sys.argv[1]
-        print(f"🌐 Using server URL: {server_url}")
-    else:
-        print("ℹ️  Usage: python falconcore-agent-systray.py [SERVER_URL]")
-        print("ℹ️  Example: python falconcore-agent-systray.py http://localhost:5000")
-        server_url = "http://localhost:5000"
-    
+    server_url = args.server or args.server_url
     try:
-        app = FalconCoreTrayApp()
-        app.agent.server_url = server_url
-        app.agent.config['server_url'] = server_url
-        
+        FalconCoreTrayApp(server_url=server_url, enroll_token=args.token, console=args.console, config_file=args.config)
+    except KeyboardInterrupt:
+        pass
     except Exception as e:
         print(f"❌ Failed to start application: {e}")
         sys.exit(1)

@@ -4,11 +4,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "falconcore-agent"
-version = "2.1.1"
+version = "2.2.0"
 description = "Enterprise cybersecurity threat intelligence agent with system tray integration"
 readme = "README.md"
 authors = [
-    {name = "Your Name", email = "your.email@example.com"}
+    {name = "FalconCore"}
 ]
 license = {text = "MIT"}
 requires-python = ">=3.8"
@@ -36,25 +36,29 @@ dependencies = [
     "requests>=2.25.0",
     "psutil>=5.8.0",
     "packaging>=21.0",
-    "opentelemetry-api>=1.12.0",
-    "opentelemetry-sdk>=1.12.0",
-    "opentelemetry-exporter-jaeger-thrift>=1.12.0",
-    "opentelemetry-instrumentation-requests>=0.33b0"
+    "pystray>=0.19.0; platform_system != 'Darwin'",
+    "pillow>=8.0.0; platform_system != 'Darwin'",
+    "rumps>=0.3.0; platform_system == 'Darwin'",
 ]
 
 [project.urls]
-Homepage = "https://github.com/yourusername/falconcore-agent"
-Documentation = "https://github.com/yourusername/falconcore-agent#readme"
-Repository = "https://github.com/yourusername/falconcore-agent"
-"Bug Tracker" = "https://github.com/yourusername/falconcore-agent/issues"
+Homepage = "https://falconcore.io"
+Documentation = "https://falconcore.io/docs/agent"
+Dashboard = "https://falconcore.io/dashboard"
 
 [project.optional-dependencies]
 gui = ["pystray>=0.19.0", "pillow>=8.0.0"]
 macos = ["rumps>=0.3.0"]
+tracing = [
+    "opentelemetry-api>=1.12.0",
+    "opentelemetry-sdk>=1.12.0",
+    "opentelemetry-exporter-jaeger-thrift>=1.12.0",
+    "opentelemetry-instrumentation-requests>=0.33b0",
+]
 
-# [project.scripts]
-# falconcore-agent = "falconcore_agent.main:main"
-# falconcore = "falconcore_agent.main:main"
+[project.scripts]
+falconcore-agent = "falconcore_agent.main:main"
+falconcore = "falconcore_agent.main:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
