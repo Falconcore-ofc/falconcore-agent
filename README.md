@@ -68,15 +68,11 @@ Tracing is optional: `pip install "falconcore-agent[tracing]"` and set `FALCONCO
 ```python
 from falconcore_agent import FalconCoreAgent
 
-# Initialize with custom settings
-agent = FalconCoreAgent(
-    server_url="https://your-server.com",
-    scan_interval=600,  # 10 minutes
-    enable_gui=True
-)
+agent = FalconCoreAgent(enroll_token="fce_your_token")  # server defaults to https://falconcore.io
+agent.scan_interval = 600  # seconds
 
-# Start monitoring
-agent.start_monitoring()
+if agent.register_agent():
+    agent.start_monitoring()  # runs in a background thread
 ```
 
 ## 🏢 Enterprise Features
