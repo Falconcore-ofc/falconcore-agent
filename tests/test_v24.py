@@ -1,6 +1,8 @@
 import hashlib
 import json
+import os
 import plistlib
+import sys
 
 import pytest
 
@@ -14,6 +16,7 @@ from falconcore_agent.detection import Finding, classify_connection, classify_pr
 def agent(tmp_path, monkeypatch):
     home = tmp_path / "home"; (home / "Documents").mkdir(parents=True); (home / "Downloads").mkdir()
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))  # Windows
     monkeypatch.setattr(q, "QUARANTINE_DIR", str(home / "FalconCore/Quarantine"))
     monkeypatch.setattr(q, "METADATA_FILE", str(home / "FalconCore/quarantine_metadata.json"))
     a = m.FalconCoreAgent(config_file=str(tmp_path / "cfg" / "agent.json"), server_url="http://localhost:9")
@@ -29,7 +32,7 @@ def test_ignore_by_rule_process_path_and_remote(tmp_path):
     assert is_ignored(Finding("file", "file.risky_download", "low", "t", "k", {"path": "/x/a.jar"}), ign)
     assert is_ignored(classify_process("xmrig"), ign)
     assert is_ignored(classify_process("tool", exe=str(tmp_path / "lab" / "bin" / "tool"),
-                                       temp_dirs=[str(tmp_path).lower() + "/"]), ign)
+                                       temp_dirs=[str(tmp_path).lower() + os.sep]), ign)
     assert is_ignored(classify_connection("10.0.0.5", 4444), ign)
     assert is_ignored(classify_connection("8.8.8.8", 6667), ign)
     assert not is_ignored(classify_connection("10.0.0.6", 4444), ign)
@@ -140,6 +143,7 @@ def test_unenroll_removes_credentials_only(tmp_path, monkeypatch, capsys):
 
 def test_status_offline(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     monkeypatch.setattr(q, "METADATA_FILE", str(tmp_path / "none.json"))
     monkeypatch.setattr(service, "status", lambda: "not installed")
     cfg = tmp_path / "agent.json"
@@ -154,6 +158,7 @@ def test_status_offline(tmp_path, monkeypatch, capsys):
 
 # ---------------------------------------------------------------- service files
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX paths")
 def test_launchd_plist_is_valid_and_escaped():
     cmd = service.agent_command("/Users/a b/&cfg.json", python="/usr/bin/python3")
     data = plistlib.loads(service.launchd_plist(cmd, "/tmp/log & more.log").encode())

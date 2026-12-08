@@ -10,6 +10,7 @@ from falconcore_agent.state import AgentState
 def agent(tmp_path, monkeypatch):
     home = tmp_path / "home"; (home / "Documents").mkdir(parents=True); (home / "Downloads").mkdir()
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))  # Windows
     monkeypatch.setattr(q, "QUARANTINE_DIR", str(home / "FalconCore/Quarantine"))
     monkeypatch.setattr(q, "METADATA_FILE", str(home / "FalconCore/quarantine_metadata.json"))
     a = m.FalconCoreAgent(config_file=str(tmp_path / "cfg" / "agent.json"), server_url="http://localhost:9")

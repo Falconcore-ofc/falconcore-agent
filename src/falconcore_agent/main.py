@@ -64,7 +64,7 @@ except ImportError:
 try:
     import rumps
     RUMPS_AVAILABLE = True
-except ImportError:
+except Exception:
     RUMPS_AVAILABLE = False
 
 try:
@@ -72,14 +72,14 @@ try:
     from pystray import MenuItem as item
     from PIL import Image, ImageDraw
     PYSTRAY_AVAILABLE = True
-except ImportError:
+except Exception:  # ImportError, or no display on a headless Linux server (Xlib DisplayNameError)
     PYSTRAY_AVAILABLE = False
 
 try:
     import tkinter as tk
     from tkinter import messagebox, simpledialog
     TKINTER_AVAILABLE = True
-except ImportError:
+except Exception:
     TKINTER_AVAILABLE = False
 
 # Minimal no-op tracing, used when OpenTelemetry is missing or tracing is disabled
