@@ -13,6 +13,7 @@ All notable changes to `falconcore-agent`. Source: https://github.com/Falconcore
 
 **Fixed**
 - On Linux machines without a display (servers, containers, SSH sessions), the agent crashed at startup, even with `--console`, because the tray library raised an X11 error while importing. It now falls back to console mode.
+- On Windows, the agent crashed with `UnicodeEncodeError` when its output was redirected to a file or pipe (scheduled tasks, logging). Characters the console can't display are now replaced.
 - DLP `log` and `warn` rules sent a violation report on every scan (every 5 minutes) for as long as the file existed. They are now reported once per file and re-alerted after `realert_hours`.
 - DLP reports that failed while offline were saved to `failed_violation_reports.json` but never re-sent. They are now retried after each scan, and a report is dropped after 10 failed attempts.
 - The legacy `alert` DLP action is treated as `warn`. Before, it failed as an unknown action.

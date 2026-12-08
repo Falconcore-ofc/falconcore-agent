@@ -28,6 +28,21 @@ import psutil
 import platform
 import argparse
 
+
+def _safe_console():
+    """Windows code pages (cp1252 etc.) can't encode the emoji in our messages; when output is
+    redirected there, printing would raise UnicodeEncodeError. Replace unencodable characters instead."""
+    for stream in (sys.stdout, sys.stderr):
+        enc = (getattr(stream, "encoding", None) or "").lower().replace("-", "")
+        if stream is not None and enc != "utf8" and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(errors="replace")
+            except Exception:
+                pass
+
+
+_safe_console()
+
 try:
     from .detection import (Finding, classify_process, classify_connection, classify_download, _user_dirs,
                             load_ignores, is_ignored)

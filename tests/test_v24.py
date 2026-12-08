@@ -178,3 +178,17 @@ def test_systemd_unit_quotes_paths():
 def test_windows_install_only_prints_command():
     ok, msg = service.install(system="Windows")
     assert not ok and "schtasks /Create /SC ONLOGON" in msg
+
+
+def test_messages_survive_non_utf8_output():
+    import io
+    buf = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
+    old = sys.stdout
+    sys.stdout = buf
+    try:
+        m._safe_console()
+        print("🦅 FalconCore Agent")
+        buf.flush()
+    finally:
+        sys.stdout = old
+    assert buf.buffer.getvalue() == "? FalconCore Agent\n".encode().replace(b"\n", os.linesep.encode())
