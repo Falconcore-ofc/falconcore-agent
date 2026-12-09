@@ -60,6 +60,8 @@ def test_scan_reports_each_finding_once(agent, monkeypatch):
     a.api_key = "k"
     monkeypatch.setattr(a, "scan_processes", lambda: [])
     monkeypatch.setattr(a, "scan_network", lambda: [])
+    monkeypatch.setattr(a, "scan_persistence", lambda: [])
+    monkeypatch.setattr(a, "scan_behavior", lambda: [])
     monkeypatch.setattr(a, "submit_scan_results", lambda d: sent.append(len(d["new_findings"])) or True)
     a.run_security_scan(); a.run_security_scan()
     assert sent == [1, 0]

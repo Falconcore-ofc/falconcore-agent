@@ -46,11 +46,31 @@ The agent scans every 5 minutes by default. It sends a finding to your dashboard
 | Suspicious connections | Established connections to classic backdoor, C2 or mining-pool ports: 4444, 1337, 31337, 6666–6669, 3333, 14444, 14433, 5555. Loopback, link-local and multicast addresses are ignored | Medium–High |
 | Risky downloads | Files in Downloads that *this* OS would run: `.exe`, `.ps1`, `.bat`, `.js`, `.msi`, … on Windows; `.jar`, `.command`, `.scpt` on macOS; `.jar`, `.run`, `.AppImage` on Linux | Low |
 | **DLP** | Any file in your DLP folders whose SHA-256 matches a rule from your dashboard | Rule's severity |
+| **Antivirus (ClamAV)** | Files created or changed in Downloads, Desktop and Documents since the last scan, checked hourly with your installed ClamAV (`clamdscan` if `clamd` is running, else `clamscan`). Detections can be reported or quarantined | Critical |
+| **macOS behavior** | Every running program gets a 0–100 risk score from independent signals: unsigned, ad-hoc or broken code signature; downloaded and not notarized; running from temp, Downloads, a hidden folder or a disk image; program file deleted while running; started by Word, Preview, a browser or Mail; reverse-shell, `curl … \| sh` or encoded command lines; fake AppleScript password prompts (the Atomic/AMOS stealer trick); keychain dumping; known macOS malware family names. Reported at 40+ | Medium–Critical |
+| **Autostart (EDR)** | LaunchAgents/LaunchDaemons, systemd units, autostart entries, crontabs, Windows Run keys and Startup folders. The first scan records a baseline; new items are reported after that, and any item that runs a program from a temp, Downloads or hidden folder is reported right away | Medium–High |
+
+### Device compliance
+
+`falconcore-agent compliance` checks the device settings that SOC 2 and ISO 27001 audits (and tools like Drata) ask about, and the agent sends them to your dashboard hourly:
+
+| Check | macOS | Windows | Linux |
+|---|---|---|---|
+| Disk encryption | FileVault | BitLocker on C: | LUKS/dm-crypt root |
+| Antivirus | ClamAV with signatures ≤ 7 days old, or CrowdStrike, SentinelOne, Sophos, Defender, Jamf Protect, … | Windows Security Center (Defender or another AV, enabled and up to date) | ClamAV with fresh signatures |
+| Auto-updates | Software Update checks and installs security updates | No `NoAutoUpdate` policy | unattended-upgrades or dnf-automatic |
+| Screen lock | Screen saver or display sleep, plus password, within 15 minutes | Secure screen saver or display timeout within 15 minutes | GNOME lock within 15 minutes |
+| Password manager | 1Password, Bitwarden, Apple Passwords, LastPass, Dashlane, Keeper, KeePassXC, … | same list | same list |
+| Firewall | Application firewall | All profiles on | ufw or firewalld |
+| Also on macOS | Gatekeeper, System Integrity Protection | | |
+
+A device is **compliant** when disk encryption, antivirus, auto-updates, screen lock and password manager all pass. Checks run read-only commands and never need admin rights; anything that can't be determined is reported as `unknown`, never guessed.
 
 ### What it does not do
 
-- It is **not antivirus**. It doesn't use malware signature databases or behavioural heuristics, and it doesn't scan memory.
-- It doesn't watch files in real time. Checks run on the scan interval.
+- It does not ship its own signature engine: antivirus scanning uses the ClamAV you install (`falconcore-agent av install-help`). Without ClamAV, the antivirus scan is skipped and the compliance check reports that.
+- It doesn't watch files or processes in real time. Checks run on the scan interval, so a program that starts and exits between scans can be missed. Commercial macOS EDRs get a live event stream from Apple's Endpoint Security framework, which requires a system extension with an Apple-granted entitlement; this agent runs as a normal user process.
+- It doesn't scan memory.
 - On macOS without root, the network check only covers connections from your own user's processes.
 
 ## DLP rules
@@ -90,6 +110,11 @@ falconcore-agent --config PATH          use another config file
 falconcore-agent --version
 
 falconcore-agent status [--offline]     enrollment, server check, service, quarantine, latest version
+falconcore-agent compliance [--json]    disk encryption, AV, updates, screen lock, password manager, firewall
+falconcore-agent compliance --send      ...and send it to your dashboard now (exit code 3 if not compliant)
+falconcore-agent av status              ClamAV version and signature age
+falconcore-agent av scan [PATH...]      scan paths, or files changed since the last scan (--full: everything)
+falconcore-agent av install-help        how to install ClamAV
 falconcore-agent service install        start in the background at login
 falconcore-agent service uninstall
 falconcore-agent service status
@@ -125,6 +150,14 @@ The config file is created on first run:
   "dlp_max_files": 20000,
   "realert_hours": 24,
 
+  "av_enabled": true,
+  "av_action": "report",
+  "av_interval_minutes": 60,
+  "av_paths": ["~/Downloads", "~/Desktop", "~/Documents"],
+  "edr_enabled": true,
+  "behavior_enabled": true,
+  "posture_interval_minutes": 60,
+
   "ignore_rules": ["file.risky_download"],
   "ignore_processes": ["my-test-miner"],
   "ignore_paths": ["~/Projects/malware-lab"],
@@ -138,7 +171,11 @@ The config file is created on first run:
 | `dlp_paths` | Folders checked against DLP rules. Hidden folders, `node_modules`, `.git`, virtualenvs and caches are skipped. |
 | `dlp_max_file_mb`, `dlp_max_files` | Files larger than this are skipped, and a scan stops after this many files. |
 | `realert_hours` | How long before a finding that is still present is reported again. |
-| `ignore_rules` | Rule ids to silence: `process.miner_name`, `process.miner_cmdline`, `process.keylogger_name`, `process.runs_from_temp`, `network.suspicious_port`, `file.risky_download`, `dlp.file_hash`. |
+| `av_enabled`, `av_action` | ClamAV scanning on or off; `report` (default) or `quarantine` detections. |
+| `av_interval_minutes`, `av_paths`, `av_max_files`, `av_max_file_mb` | How often and what ClamAV scans (default hourly, up to 5,000 changed files of up to 100 MB). |
+| `edr_enabled`, `behavior_enabled` | Autostart monitoring and the macOS behavior engine. |
+| `posture_interval_minutes` | How often compliance posture is sent (default 60). |
+| `ignore_rules` | Rule ids to silence: `process.miner_name`, `process.miner_cmdline`, `process.keylogger_name`, `process.runs_from_temp`, `network.suspicious_port`, `file.risky_download`, `dlp.file_hash`, `av.malware`, `macos.behavior`, `edr.persistence_new`, `edr.persistence_suspicious`. |
 | `ignore_processes` | Process names to silence (case-insensitive). |
 | `ignore_paths` | Files or folders to silence, for both file findings and programs running from them. |
 | `ignore_remote` | Network findings to silence: `ip`, `ip:port` or `:port`. |

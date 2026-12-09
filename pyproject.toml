@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "falconcore-agent"
-version = "2.4.0"
-description = "Endpoint security agent for macOS, Windows and Linux: flags crypto-miners, keyloggers, backdoor connections and risky downloads, enforces file-hash DLP rules, and reports to a FalconCore dashboard."
+version = "2.5.0"
+description = "Open-source endpoint security and compliance agent for macOS, Windows and Linux: ClamAV antivirus, macOS behavioral detection, autostart (EDR) monitoring, device compliance checks (disk encryption, AV, updates, screen lock, password manager) and file-hash DLP, reporting to a FalconCore dashboard."
 readme = "README.md"
 authors = [{ name = "Modern Logic Labs" }]
 license = "MIT"
@@ -14,6 +14,7 @@ requires-python = ">=3.9"
 keywords = [
     "security", "endpoint-security", "edr", "dlp", "data-loss-prevention",
     "cryptominer", "keylogger", "malware-detection", "quarantine", "system-tray",
+    "antivirus", "clamav", "compliance", "soc2", "drata", "disk-encryption", "macos",
 ]
 classifiers = [
     "Development Status :: 4 - Beta",
