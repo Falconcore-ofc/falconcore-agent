@@ -4,11 +4,13 @@ FalconCore Security Agent
 
 Endpoint agent for macOS, Windows and Linux: flags crypto-miners, keyloggers,
 backdoor/C2 connections and risky downloads, enforces file-hash DLP rules, and
-reports new findings to a FalconCore dashboard. Runs as a system tray app or
+reports new findings to a FalconCore dashboard. Also scans with ClamAV, watches
+autostart items (EDR persistence), and reports device compliance posture (disk
+encryption, antivirus, auto-updates, screen lock, password manager, firewall). Runs as a system tray app or
 headless (--console / background service).
 """
 
-__version__ = "2.4.0"
+__version__ = "2.5.0"
 
 DEFAULT_SERVER_URL = "https://falconcore.io"
 
@@ -49,12 +51,20 @@ try:
     from .state import AgentState, walk_files
     from . import quarantine as quarantine_store
     from . import service as service_mod
+    from . import compliance as compliance_mod
+    from .av import AVScanner, detection_findings, INSTALL_HELP as AV_INSTALL_HELP
+    from .edr import PersistenceMonitor
+    from . import macos_heuristics
 except ImportError:  # running main.py directly
     from falconcore_agent.detection import (Finding, classify_process, classify_connection, classify_download,
                                             _user_dirs, load_ignores, is_ignored)
     from falconcore_agent.state import AgentState, walk_files
     from falconcore_agent import quarantine as quarantine_store
     from falconcore_agent import service as service_mod
+    from falconcore_agent import compliance as compliance_mod
+    from falconcore_agent.av import AVScanner, detection_findings, INSTALL_HELP as AV_INSTALL_HELP
+    from falconcore_agent.edr import PersistenceMonitor
+    from falconcore_agent import macos_heuristics
 
 # Try to import packaging for version comparison, fallback to simple comparison
 try:
@@ -158,6 +168,22 @@ class FalconCoreAgent:
                                 realert_seconds=int(self.config.get('realert_hours', 24)) * 3600)
         self.ignores = load_ignores(self.config)
         self.ignored_count = 0
+        state_dir = os.path.dirname(self.config_file)
+        # Antivirus (ClamAV), EDR persistence and compliance posture
+        self.av_enabled = self.config.get('av_enabled', True)
+        self.av_action = self.config.get('av_action', 'report')  # report | quarantine
+        self.av_interval = int(self.config.get('av_interval_minutes', 60)) * 60
+        self.av = AVScanner(os.path.join(state_dir, "av-state.json"),
+                            self.config.get('av_paths') or ['~/Downloads', '~/Desktop', '~/Documents'],
+                            max_files=int(self.config.get('av_max_files', 5000)),
+                            max_file_mb=int(self.config.get('av_max_file_mb', 100)))
+        self.edr_enabled = self.config.get('edr_enabled', True)
+        self.persistence = PersistenceMonitor(os.path.join(state_dir, "edr-state.json"))
+        self.behavior_enabled = self.config.get('behavior_enabled', True) and platform.system() == "Darwin"
+        self.signatures = macos_heuristics.SignatureCache(os.path.join(state_dir, "codesign-cache.json"))
+        self.posture_interval = int(self.config.get('posture_interval_minutes', 60)) * 60
+        self.last_posture_sent = 0.0
+        self.last_posture = None
         self.current_findings = []
         self.running = False
         
@@ -386,9 +412,22 @@ class FalconCoreAgent:
         if not os.path.exists(self.config_file) and os.path.exists(legacy):
             try:
                 os.makedirs(os.path.dirname(self.config_file), exist_ok=True)
-                with open(legacy) as src, open(self.config_file, "w") as dst:
-                    dst.write(src.read())
-                print(f"ℹ️  Migrated config to {self.config_file}")
+                with open(legacy) as src:
+                    old = json.load(src)
+                # Keep settings, but drop credentials and server addresses from other servers
+                # (2.1.x configs often point at retired dev servers such as *.replit.dev or localhost).
+                server = str(old.get("server_url", "")).rstrip("/")
+                if server != DEFAULT_SERVER_URL:
+                    for k in ("server_url", "agent_id", "api_key", "enroll_token", "registered_at", "company_id"):
+                        old.pop(k, None)
+                with open(self.config_file, "w") as dst:
+                    json.dump(old, dst, indent=2)
+                try:
+                    os.chmod(self.config_file, 0o600)
+                except OSError:
+                    pass
+                print(f"ℹ️  Migrated settings from {legacy} to {self.config_file}"
+                      + ("" if server == DEFAULT_SERVER_URL else f" (ignored old server {server}; enroll again with --token)"))
             except Exception as e:
                 print(f"⚠️  Could not migrate legacy config: {e}")
 
@@ -1219,6 +1258,80 @@ class FalconCoreAgent:
             'details': {**f.details, 'rule': f.rule, 'severity': f.severity},
         }
 
+    def scan_persistence(self):
+        """EDR: new or suspicious autostart items (LaunchAgents, systemd, Run keys, ...)."""
+        if not self.edr_enabled:
+            return []
+        return self.persistence.scan()
+
+    def scan_behavior(self):
+        """macOS behavioral engine: code signing, provenance, process lineage, command lines."""
+        if not self.behavior_enabled:
+            return []
+        return macos_heuristics.scan(psutil, self.signatures)
+
+    def run_av_scan(self, full=False):
+        """Scan files changed since the last AV scan with ClamAV and report detections."""
+        if not self.av_enabled:
+            return None
+        result = self.av.scan(full=full)
+        if result["error"] and result["engine"]:
+            print(f"⚠️  ClamAV: {result['error']}")
+        hits = result["detections"]
+        if hits:
+            findings = [f for f in detection_findings(hits, result["engine"]) if not is_ignored(f, self.ignores)]
+            for f in findings:
+                if self.av_action == 'quarantine' and os.path.exists(f.details["path"]):
+                    ok, msg = self.quarantine_file(f.details["path"], {"rule": f.rule, "signature": f.details["signature"],
+                                                                       "severity": f.severity})
+                    f.details["action"] = "quarantined" if ok else f"quarantine failed: {msg}"
+                else:
+                    f.details["action"] = "reported"
+                print(f"   🦠 [{f.severity.upper()}] {f.title}")
+            new = self.state.filter_new(findings)
+            if new and not self.submit_scan_results({'new_findings': new}):
+                for f in new:
+                    self.state.seen.pop(f.key, None)
+            self.state.save()
+            self.threat_count += len(findings)
+        if result["engine"]:
+            print(f"🦠 ClamAV scanned {result['scanned']} file(s): {len(hits)} detection(s)")
+        return result
+
+    def report_posture(self, force=False):
+        """Collect device compliance posture and send it to the server (hourly by default)."""
+        if not force and time.time() - self.last_posture_sent < self.posture_interval:
+            return None
+        posture = compliance_mod.collect_posture()
+        posture["av"] = {"enabled": self.av_enabled, "action": self.av_action, "lastScan": self.av.last_result}
+        posture["agentVersion"] = __version__
+        posture["hostname"] = self.hostname
+        posture["username"] = self._login_user()
+        self.last_posture = posture
+        if not self.api_key:
+            return posture
+        try:
+            r = requests.post(f"{self.server_url}/api/agent/posture",
+                              json={'agent_id': self.agent_id, 'posture': posture},
+                              headers={'x-agent-api-key': self.api_key}, timeout=30)
+            if r.status_code == 200:
+                self.last_posture_sent = time.time()
+            elif r.status_code == 404:
+                self.last_posture_sent = time.time()  # older server without posture support
+            else:
+                print(f"⚠️  Posture report failed: HTTP {r.status_code}")
+        except Exception as e:
+            print(f"⚠️  Posture report error: {e}")
+        return posture
+
+    @staticmethod
+    def _login_user():
+        try:
+            import getpass
+            return getpass.getuser()
+        except Exception:
+            return None
+
     def submit_scan_results(self, scan_data):
         """Submit new findings to the server. Returns True if nothing needed sending or the POST succeeded."""
         with self.tracer.start_as_current_span("submit_scan_results") as span:
@@ -1259,7 +1372,8 @@ class FalconCoreAgent:
             try:
                 print(f"🔍 Starting security scan at {datetime.now():%Y-%m-%d %H:%M:%S}")
                 findings = []
-                for scanner in (self.scan_processes, self.scan_network, self.scan_files):
+                for scanner in (self.scan_processes, self.scan_network, self.scan_files, self.scan_persistence,
+                                self.scan_behavior):
                     try:
                         findings += scanner()
                     except Exception as e:  # one broken scanner must not stop the others
@@ -1319,6 +1433,9 @@ class FalconCoreAgent:
                     self.run_security_scan()
                     self.send_heartbeat()
                     self.retry_failed_violation_reports()
+                    self.report_posture()
+                    if self.av_enabled and time.time() - self.av.last_scan >= self.av_interval:
+                        self.run_av_scan()
                     
                     # Check for agent updates (respects hourly interval)
                     self.check_for_updates()
@@ -1807,6 +1924,71 @@ def unenroll_main(argv):
 SEVERITY_ORDER = ["low", "medium", "high", "critical"]
 
 
+def compliance_main(argv):
+    ap = argparse.ArgumentParser(prog="falconcore-agent compliance",
+                                 description="Check this device's compliance posture: disk encryption, antivirus, "
+                                             "auto-updates, screen lock, password manager and firewall.")
+    ap.add_argument("--json", action="store_true", help="Print the posture as JSON")
+    ap.add_argument("--send", action="store_true", help="Also send it to your FalconCore dashboard")
+    ap.add_argument("--config", help="Path to agent config file")
+    a = ap.parse_args(argv)
+    if a.send:
+        import contextlib, io
+        with contextlib.redirect_stdout(io.StringIO()):
+            agent = FalconCoreAgent(config_file=a.config)
+        if not agent.api_key:
+            print("Not enrolled. Run: falconcore-agent --token <token from your dashboard> --once", file=sys.stderr)
+            return 1
+        posture = agent.report_posture(force=True)
+        sent = agent.last_posture_sent > 0
+    else:
+        posture, sent = compliance_mod.collect_posture(), False
+    print(json.dumps(posture, indent=2) if a.json else compliance_mod.format_posture(posture))
+    if a.send and not a.json:
+        print("Sent to dashboard." if sent else "Could not send to the dashboard (see above).")
+    return 0 if posture["compliant"] else 3
+
+
+def av_main(argv):
+    ap = argparse.ArgumentParser(prog="falconcore-agent av", description="Antivirus scanning with ClamAV.")
+    sub = ap.add_subparsers(dest="cmd")
+    sc = sub.add_parser("scan", help="Scan files with ClamAV (default: files changed since the last scan)")
+    sc.add_argument("paths", nargs="*", help="Files or folders to scan")
+    sc.add_argument("--full", action="store_true", help="Scan every file in the watched folders, not just changed ones")
+    sub.add_parser("status", help="Show the ClamAV install and signature age")
+    sub.add_parser("install-help", help="How to install ClamAV")
+    ap.add_argument("--config", help="Path to agent config file")
+    a = ap.parse_args(argv)
+    if a.cmd == "install-help":
+        print(AV_INSTALL_HELP)
+        return 0
+    if a.cmd in (None, "status"):
+        st = compliance_mod.clamav_status()
+        if not st.get("installed"):
+            print("ClamAV: not installed\n\n" + AV_INSTALL_HELP)
+            return 1
+        print(f"ClamAV {st['version']} at {st['path']}\nSignatures: {st.get('signaturesDate') or 'unknown'}"
+              f" ({st.get('signaturesAgeDays')} day(s) old{'' if st.get('fresh') else '; run freshclam'})")
+        return 0
+    import contextlib, io
+    with contextlib.redirect_stdout(io.StringIO()):
+        agent = FalconCoreAgent(config_file=a.config)
+    if a.paths:
+        res = agent.av.scan(paths=a.paths)
+        hits = res["detections"]
+        for path, sig in hits:
+            print(f"🦠 {sig}: {path}")
+        if res["error"]:
+            print(f"⚠️  {res['error']}")
+        print(f"Scanned {len(a.paths)} path(s) with {res['engine'] or 'nothing'}: {len(hits)} detection(s)")
+        return 2 if hits else (1 if res["error"] else 0)
+    res = agent.run_av_scan(full=a.full)
+    if res and res["error"] and not res["engine"]:
+        print("ClamAV is not installed.\n\n" + AV_INSTALL_HELP)
+        return 1
+    return 2 if res and res["detections"] else 0
+
+
 def main(argv=None):
     """Main entry point"""
     argv = list(sys.argv[1:] if argv is None else argv)
@@ -1818,6 +2000,10 @@ def main(argv=None):
         sys.exit(unenroll_main(argv[1:]))
     if argv and argv[0] == "service":
         sys.exit(service_mod.main(argv[1:]))
+    if argv and argv[0] == "compliance":
+        sys.exit(compliance_main(argv[1:]))
+    if argv and argv[0] == "av":
+        sys.exit(av_main(argv[1:]))
 
     parser = argparse.ArgumentParser(
         prog="falconcore-agent",
@@ -1825,6 +2011,8 @@ def main(argv=None):
         epilog=("More commands:\n"
                 "  falconcore-agent status                   enrollment, server and service check\n"
                 "  falconcore-agent service install          start in the background at login\n"
+                "  falconcore-agent compliance [--send]      disk encryption, AV, updates, screen lock, ...\n"
+                "  falconcore-agent av scan [PATH...|--full] scan with ClamAV\n"
                 "  falconcore-agent quarantine list|restore  manage quarantined files\n"
                 "  falconcore-agent unenroll                 forget this device's credentials\n\n"
                 "Docs: https://github.com/Falconcore-ofc/falconcore-agent"),

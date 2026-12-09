@@ -52,6 +52,8 @@ def test_scan_drops_excluded_findings(agent, monkeypatch):
     a.ignores = load_ignores({"ignore_rules": ["file.risky_download"]})
     monkeypatch.setattr(a, "scan_processes", lambda: [])
     monkeypatch.setattr(a, "scan_network", lambda: [])
+    monkeypatch.setattr(a, "scan_persistence", lambda: [])
+    monkeypatch.setattr(a, "scan_behavior", lambda: [])
     monkeypatch.setattr(a, "submit_scan_results", lambda d: True)
     assert a.run_security_scan() == []
     assert a.ignored_count == 1
@@ -69,6 +71,8 @@ def test_dlp_log_rule_reported_once_per_realert_window(agent, monkeypatch):
     a.report_dlp_violation = lambda v: reports.append(v) or True
     monkeypatch.setattr(a, "scan_processes", lambda: [])
     monkeypatch.setattr(a, "scan_network", lambda: [])
+    monkeypatch.setattr(a, "scan_persistence", lambda: [])
+    monkeypatch.setattr(a, "scan_behavior", lambda: [])
     monkeypatch.setattr(a, "submit_scan_results", lambda d: True)
     a.run_security_scan(); a.run_security_scan(); a.run_security_scan()
     assert len(reports) == 1

@@ -2,6 +2,17 @@
 
 All notable changes to `falconcore-agent`. Source: https://github.com/Falconcore-ofc/falconcore-agent
 
+## 2.5.0
+
+**New**
+- **Antivirus with ClamAV.** Every hour the agent scans files created or changed in Downloads, Desktop and Documents with your installed ClamAV and reports detections as critical findings (`av_action: "quarantine"` moves them to quarantine instead). `falconcore-agent av status | scan | install-help`.
+- **macOS behavior engine.** Each running program gets a 0–100 risk score from code signing (unsigned, ad-hoc, broken), Gatekeeper provenance (downloaded, not notarized), location (temp, Downloads, hidden, disk image), a deleted program file, process lineage (Office/browser/Mail spawning shells or script hosts), command lines (reverse shells, `curl | sh`, encoded payloads, fake AppleScript password prompts, keychain dumping) and known macOS malware family names. Findings start at 40. Signature checks are cached per binary, so repeat scans take under a second.
+- **EDR autostart monitoring** on macOS, Linux and Windows: new LaunchAgents/Daemons, systemd units, autostart entries, crontabs, Run keys and Startup items are reported after a baseline, and any autostart program in a temp, Downloads or hidden folder is reported immediately.
+- **Device compliance posture**: disk encryption, antivirus, auto-updates, screen lock (≤ 15 min), password manager and firewall on all three OSes, plus Gatekeeper and SIP on macOS. `falconcore-agent compliance [--json] [--send]`. The agent sends posture to the dashboard hourly (`POST /api/agent/posture`), where it feeds the organization's compliance view and the Drata device sync.
+
+**Fixed**
+- Upgrading from 2.1.x copied the old `falconcore-agent.json` as-is, including its server address and API key, so the agent kept talking to retired development servers (for example `*.replit.dev` or `localhost`). Migration now keeps your settings but drops credentials and any server other than falconcore.io; enroll again with `--token`.
+
 ## 2.4.0
 
 **New**
