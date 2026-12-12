@@ -178,7 +178,7 @@ class NpzSeq(lgb.Sequence):
         return self.n
 
     def __getitem__(self, idx):
-        out = self._x()[idx]
+        out = np.asarray(self._x()[idx], dtype=np.float64)   # LightGBM's sampler needs doubles (values stay float32-exact)
         if isinstance(idx, slice) and (idx.stop or 0) >= self.n:
             self._X = None  # done with this file
         return out

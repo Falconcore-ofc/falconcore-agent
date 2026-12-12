@@ -141,7 +141,9 @@ class Protection:
         self.ransomware_action = g("ransomware_action", "report")  # report | suspend
         self.reputation = Reputation(os.path.join(state_dir, "reputation-cache.json"), vt_key=g("virustotal_api_key"),
                                      abusech_key=g("abusech_auth_key"),
-                                     circl=g("circl_lookup", True)) if g("reputation_enabled", True) else None
+                                     circl=g("circl_lookup", True), server=g("reputation_server"),
+                                     server_token=lambda: getattr(self.agent, "api_key", None)) \
+            if g("reputation_enabled", True) else None
         self.ml_enabled = g("ml_enabled", True)
         self.sinkhole = Sinkhole(os.path.join(state_dir, "sinkhole.json")) if g("sinkhole_enabled", True) else None
         ar = g("active_response") or {}

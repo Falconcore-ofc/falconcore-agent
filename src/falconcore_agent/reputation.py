@@ -132,12 +132,17 @@ def score(signals, vt_count=0, ml_prob=None, ml_threshold=0.5):
 
 
 class Reputation:
-    def __init__(self, cache_path, vt_key=None, abusech_key=None, circl=True, http=None):
+    def __init__(self, cache_path, vt_key=None, abusech_key=None, circl=True, http=None, server=None, server_token=None):
         self.cache_path = cache_path
         self.vt_key = vt_key or os.environ.get("VIRUSTOTAL_API_KEY")
         self.abusech_key = abusech_key or os.environ.get("ABUSECH_AUTH_KEY")
         self.circl = circl
         self.http = http
+        # A shared reputation server (falconcore-agent reputation-server) does the lookups with its own keys
+        # and caches them for every device, so the API quota is spent once per file, not once per device.
+        self.server = (server or os.environ.get("FALCONCORE_REPUTATION_SERVER") or "").rstrip("/") or None
+        self.server_token = server_token or os.environ.get("FALCONCORE_REPUTATION_TOKEN")
+        self.server_sources = []   # what the server last said it queries
         self.cache = {}
         self.vt_calls = []   # timestamps, for the free-tier rate limit
         try:
@@ -173,53 +178,41 @@ class Reputation:
         c = self.cache.get(digest)
         if c:
             ttl = 86400 if c.get("verdict") == "unknown" else 30 * 86400
-            if now - c.get("at", 0) < ttl and (c.get("vt") is not None or not self.vt_key or c.get("verdict") != "unknown"):
+            if now - c.get("at", 0) < ttl and (self.server or c.get("vt") is not None or not self.vt_key or c.get("verdict") != "unknown"):
                 return c
-        res = {"at": now, "vt": None, "mb": None, "circl": None}
-        s = self._session()
-        if self.circl:
-            try:
-                r = s.get(f"https://hashlookup.circl.lu/lookup/sha256/{digest}", timeout=15)
-                if r.status_code == 200:
-                    d = r.json()
-                    res["circl"] = {"known": True, "malicious": bool(d.get("KnownMalicious")),
-                                    "name": d.get("FileName"), "source": d.get("source")}
-                elif r.status_code == 404:
-                    res["circl"] = {"known": False}
-            except Exception:
-                pass
-        if self.abusech_key:
-            try:
-                r = s.post("https://mb-api.abuse.ch/api/v1/", data={"query": "get_info", "hash": digest},
-                           headers={"Auth-Key": self.abusech_key}, timeout=20)
-                d = r.json()
-                if d.get("query_status") == "ok" and d.get("data"):
-                    e = d["data"][0]
-                    res["mb"] = {"hit": True, "signature": e.get("signature"), "tags": e.get("tags"),
-                                 "first_seen": e.get("first_seen")}
-                elif d.get("query_status") in ("hash_not_found", "no_results"):
-                    res["mb"] = {"hit": False}
-            except Exception:
-                pass
-        if self.vt_key and self._vt_allowed(now):
-            self.vt_calls.append(now)
-            try:
-                r = s.get(f"https://www.virustotal.com/api/v3/files/{digest}", headers={"x-apikey": self.vt_key},
-                          timeout=20)
-                if r.status_code == 200:
-                    a = r.json()["data"]["attributes"]
-                    st = a.get("last_analysis_stats") or {}
-                    res["vt"] = {"found": True, "malicious": st.get("malicious", 0), "suspicious": st.get("suspicious", 0),
-                                 "harmless": st.get("harmless", 0), "undetected": st.get("undetected", 0),
-                                 "label": (a.get("popular_threat_classification") or {}).get("suggested_threat_label"),
-                                 "link": f"https://www.virustotal.com/gui/file/{digest}"}
-                elif r.status_code == 404:
-                    res["vt"] = {"found": False}
-            except Exception:
-                pass
+        if self.server:
+            # Lookups go only through the shared server, which holds the API keys. If it can't be reached the
+            # reputation step is skipped for now (ClamAV and the ML model still decide) and nothing is cached.
+            res = self._ask_server(digest, now)
+            if res is None:
+                return {"at": now, "vt": None, "mb": None, "circl": None, "verdict": "unknown", "skipped": True}
+        else:
+            vt_ok = bool(self.vt_key) and self._vt_allowed(now)
+            if vt_ok:
+                self.vt_calls.append(now)
+            res = query_sources(self._session(), digest, now, vt_key=self.vt_key if vt_ok else None,
+                                abusech_key=self.abusech_key, circl=self.circl)
         res["verdict"] = verdict(res)
         self.cache[digest] = res
         return res
+
+    def _ask_server(self, digest, now):
+        """The shared server's answer (same shape as query_sources), or None when it can't be reached."""
+        key = self.server_token() if callable(self.server_token) else self.server_token
+        try:
+            r = self._session().post(f"{self.server}/v1/hash", json={"sha256": digest}, timeout=30,
+                                     headers={"x-agent-api-key": key} if key else {})
+            if r.status_code != 200:
+                return None
+            d = r.json()
+            self.server_sources = list(d.get("sources") or [])
+            return {"at": now, "vt": d.get("vt"), "mb": d.get("mb"), "circl": d.get("circl"), "via": "server"}
+        except Exception:
+            return None
+
+    def has_lookups(self):
+        """Whether an unknown answer means something (VirusTotal or MalwareBazaar was asked)."""
+        return bool(self.vt_key or self.abusech_key or {"vt", "mb"} & set(self.server_sources))
 
     def assess(self, path, clamav_hit=None, now=None, ml_prob=None, ml_threshold=0.5, lookup=True):
         """Score one file. Returns (Finding or None, info dict)."""
@@ -246,7 +239,7 @@ class Reputation:
         if known_good or (vt.get("found") and vt.get("malicious", 0) == 0 and vt.get("harmless", 0) + vt.get("undetected", 0) > 20):
             signals = [s for s in signals if s in ("virustotal_malicious", "malwarebazaar_hit", "clamav_hit")]
         elif not vt.get("found") and not (rep.get("mb") or {}).get("hit") and not (rep.get("circl") or {}).get("known") \
-                and (self.vt_key or self.abusech_key) and signals:
+                and not rep.get("skipped") and self.has_lookups() and signals:
             signals.append("unknown_everywhere")
         s = score(signals, vt.get("malicious", 0), ml_prob, ml_threshold)
         info = {"sha256": digest, "score": s, "signals": signals, "reputation": rep, "ml": ml_prob}
@@ -261,6 +254,52 @@ class Reputation:
                        {"category": "reputation", "path": path, "sha256": digest, "score": s, "signals": signals,
                         "virustotal": vt or None, "malwarebazaar": rep.get("mb"), "circl": rep.get("circl"),
                         "ml_probability": None if ml_prob is None else round(ml_prob, 4)}), info
+
+
+def query_sources(session, digest, now, vt_key=None, abusech_key=None, circl=True):
+    """Ask CIRCL hashlookup, MalwareBazaar and VirusTotal about one SHA-256 (hash only, never the file)."""
+    res = {"at": now, "vt": None, "mb": None, "circl": None}
+    s = session
+    if circl:
+        try:
+            r = s.get(f"https://hashlookup.circl.lu/lookup/sha256/{digest}", timeout=15)
+            if r.status_code == 200:
+                d = r.json()
+                res["circl"] = {"known": True, "malicious": bool(d.get("KnownMalicious")),
+                                "name": d.get("FileName"), "source": d.get("source")}
+            elif r.status_code == 404:
+                res["circl"] = {"known": False}
+        except Exception:
+            pass
+    if abusech_key:
+        try:
+            r = s.post("https://mb-api.abuse.ch/api/v1/", data={"query": "get_info", "hash": digest},
+                       headers={"Auth-Key": abusech_key}, timeout=20)
+            d = r.json()
+            if d.get("query_status") == "ok" and d.get("data"):
+                e = d["data"][0]
+                res["mb"] = {"hit": True, "signature": e.get("signature"), "tags": e.get("tags"),
+                             "first_seen": e.get("first_seen")}
+            elif d.get("query_status") in ("hash_not_found", "no_results"):
+                res["mb"] = {"hit": False}
+        except Exception:
+            pass
+    if vt_key:
+        try:
+            r = s.get(f"https://www.virustotal.com/api/v3/files/{digest}", headers={"x-apikey": vt_key},
+                      timeout=20)
+            if r.status_code == 200:
+                a = r.json()["data"]["attributes"]
+                st = a.get("last_analysis_stats") or {}
+                res["vt"] = {"found": True, "malicious": st.get("malicious", 0), "suspicious": st.get("suspicious", 0),
+                             "harmless": st.get("harmless", 0), "undetected": st.get("undetected", 0),
+                             "label": (a.get("popular_threat_classification") or {}).get("suggested_threat_label"),
+                             "link": f"https://www.virustotal.com/gui/file/{digest}"}
+            elif r.status_code == 404:
+                res["vt"] = {"found": False}
+        except Exception:
+            pass
+    return res
 
 
 def verdict(res):

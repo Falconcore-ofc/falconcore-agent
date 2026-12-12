@@ -3,6 +3,7 @@ import json
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 from falconcore_agent import firewall as fw
 from falconcore_agent import fim
@@ -210,3 +211,101 @@ class TestPeFeatures(unittest.TestCase):
             open(pdf, "wb").write(b"%PDF-1.4\n" + b"y" * 3000)
             self.assertLess(ml.score_file(pdf, mdl), 0.1)
             self.assertIsNone(ml.score_file(os.path.join(d, "missing"), mdl))
+
+
+class _Resp:
+    def __init__(self, status, body):
+        self.status_code, self._b = status, body
+
+    def json(self):
+        return self._b
+
+
+class _FakeHTTP:
+    """Upstream sources and the console, recorded."""
+
+    def __init__(self, good_keys=("agent-key",)):
+        self.calls, self.good = [], set(good_keys)
+
+    def get(self, url, headers=None, timeout=None):
+        self.calls.append(("GET", url))
+        if "circl" in url:
+            return _Resp(404, {})
+        return _Resp(404, {})
+
+    def post(self, url, data=None, json=None, headers=None, timeout=None):
+        self.calls.append(("POST", url))
+        if url.endswith("/api/agent/verify"):
+            ok = (headers or {}).get("x-agent-api-key") in self.good
+            return _Resp(200 if ok else 401, {"ok": ok})
+        if "abuse.ch" in url:
+            if data["hash"] == "a" * 64:
+                return _Resp(200, {"query_status": "ok", "data": [{"signature": "AgentTesla", "tags": ["exe"]}]})
+            return _Resp(200, {"query_status": "hash_not_found"})
+        raise AssertionError(url)
+
+
+class TestReputationServer(unittest.TestCase):
+    def setUp(self):
+        from falconcore_agent import repserver
+        self.rs = repserver
+        self.d = tempfile.mkdtemp()
+        self.http = _FakeHTTP()
+        self.svc = repserver.Service(os.path.join(self.d, "c.db"), "https://console.test", abusech_key="k",
+                                     session=self.http)
+        self.svc.mb_limit = repserver.Limiter([(1, 1000)])
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.d, ignore_errors=True)
+
+    def upstream(self):
+        return sum(1 for m, u in self.http.calls if "abuse.ch" in u)
+
+    def test_auth_cache_and_ttl(self):
+        st, out = self.svc.handle("bad", {"sha256": "a" * 64}, now=1000)
+        self.assertEqual(st, 401)
+        st, out = self.svc.handle("agent-key", {"sha256": "A" * 64}, now=1000)
+        self.assertEqual((st, out["verdict"], out["cached"]), (200, "malicious", False))
+        self.assertEqual(out["mb"]["signature"], "AgentTesla")
+        st, out = self.svc.handle("agent-key", {"sha256": "a" * 64}, now=1000 + 20 * 86400)
+        self.assertTrue(out["cached"])                       # malicious kept 30 days
+        self.assertEqual(self.upstream(), 1)
+        verifies = sum(1 for m, u in self.http.calls if u.endswith("/verify"))
+        self.assertEqual(verifies, 3)   # bad key, good key, good key again after the 1 h auth cache ran out
+        self.svc.handle("agent-key", {"sha256": "b" * 64}, now=2000)
+        st, out = self.svc.handle("agent-key", {"sha256": "b" * 64}, now=2000 + 3600)
+        self.assertTrue(out["cached"])
+        st, out = self.svc.handle("agent-key", {"sha256": "b" * 64}, now=2000 + 2 * 86400)
+        self.assertFalse(out["cached"])                      # not found re-checked after 24 h
+        self.assertEqual(self.svc.handle("agent-key", {"sha256": "xyz"}, now=3000)[0], 400)
+
+    def test_rate_limit_per_agent(self):
+        self.svc.per_agent = (2, 100)
+        codes = [self.svc.handle("agent-key", {"sha256": "c" * 64}, now=5000 + i)[0] for i in range(3)]
+        self.assertEqual(codes, [200, 200, 429])
+
+    def test_http_end_to_end_and_agent_client(self):
+        import threading
+        from http.server import ThreadingHTTPServer
+        from falconcore_agent.reputation import Reputation
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), self.rs.make_handler(self.svc))
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            import requests
+            url = f"http://127.0.0.1:{srv.server_address[1]}"
+            rep = Reputation(os.path.join(self.d, "agent.json"), circl=False, server=url,
+                             server_token=lambda: "agent-key", http=requests.Session())
+            res = rep.lookup("a" * 64)
+            self.assertEqual((res["verdict"], res["via"]), ("malicious", "server"))
+            self.assertEqual(rep.server_sources, ["mb", "circl"])
+            rep.lookup("a" * 64)                              # agent's own cache: no second request
+            self.assertEqual(self.svc.stats["requests"], 1)
+            # server unreachable: skipped, nothing cached, no direct call to abuse.ch
+            down = Reputation(os.path.join(self.d, "b.json"), abusech_key="local", server="http://127.0.0.1:9",
+                              server_token="agent-key", http=requests.Session())
+            r = down.lookup("d" * 64)
+            self.assertTrue(r.get("skipped"))
+            self.assertNotIn("d" * 64, down.cache)
+        finally:
+            srv.shutdown()

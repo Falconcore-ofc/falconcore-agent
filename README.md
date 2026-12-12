@@ -73,6 +73,7 @@ Each engine runs on its own schedule, sends its detections as findings and sends
 | **Ransomware** | Flags bursts of rewrites with encrypted-looking contents, mass renames to ransomware extensions and ransom notes. It names the processes writing the most and can pause them (`ransomware_action: "suspend"`) | Continuous, with the on-write watcher |
 | **File reputation** | Static checks (double extension, packed, macro, dropper script, disk image or shortcut) plus SHA-256 lookups in CIRCL hashlookup, MalwareBazaar and VirusTotal. **Only hashes are sent; files are never uploaded.** | New executables, scripts, Office files, disk images |
 | **ML file scoring** | A local gradient-boosted model trained on the public [EMBER2024](https://github.com/FutureComputing4AI/EMBER2024) dataset (2.1 million files). It scores Windows executables (including .NET), Linux ELF binaries and PDFs, the formats it was trained on. Test AUC is 0.992, and it catches 88% of malware at a 1% false-positive rate. It adds to the reputation score but never quarantines on its own | Same files as reputation |
+| **Reputation server** (optional) | `falconcore-agent reputation-server` does the hash lookups for every device and caches them, so API keys stay on one machine and each file uses the quota once. Point agents at it with `reputation_server`; they authenticate with their agent key and skip the step if it's down | On a local cache miss |
 | **C2 callbacks** | Checks every connection against Feodo Tracker, Emerging Threats compromised IPs and Spamhaus DROP | Lists refreshed daily; connections every scan |
 | **Network-table sweep** | Checks sockets in all states, the ARP/neighbour cache, routes, the hosts file and the Windows DNS cache against the same lists | Daily |
 | **File integrity** | Watches the SHA-256, size, mode and owner of system configuration (`/etc`, SSH, sudoers, systemd, LaunchDaemons, hosts, cron) and your shell profiles | Hourly |
@@ -239,6 +240,7 @@ The config file is created on first run:
 | `av_full_scan_days`, `av_full_paths` | Full scan interval (7 days) and folders (`["~"]`). |
 | `av_update_hours`, `av_own_signatures` | Signature update interval, and whether the agent keeps its own ClamAV database (default true). |
 | `virustotal_api_key`, `abusech_auth_key`, `circl_lookup` | Hash reputation sources. VirusTotal and MalwareBazaar need a free API key; CIRCL needs none. Only SHA-256 hashes are sent. |
+| `reputation_server` | URL of a shared reputation server. When set, every lookup goes through it (with this device's agent key) and the local keys above are not used. |
 | `ml_enabled`, `ml_threshold` | Local ML file scoring and the probability that counts as malicious (default: the model's own threshold, set at 1% false positives on the test set). |
 | `ransomware_enabled`, `ransomware_action` | `report` (default) or `suspend` the processes writing the most. |
 | `threat_intel_enabled`, `threat_intel_refresh_hours`, `threat_intel_sweep_hours`, `threat_intel_feeds` | C2 blocklists, how often to refresh them and sweep network tables (24 h each), and extra feeds as `[{"name", "label", "url", "severity"}]`. |

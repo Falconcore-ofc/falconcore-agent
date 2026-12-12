@@ -2169,6 +2169,9 @@ def main(argv=None):
         sys.exit(av_main(argv[1:]))
     if argv and argv[0] == "sinkhole":
         sys.exit(sinkhole_main(argv[1:]))
+    if argv and argv[0] == "reputation-server":
+        from . import repserver
+        sys.exit(repserver.main(argv[1:]))
     if argv and argv[0] == "firewall":
         sys.exit(firewall_main(argv[1:]))
     if argv and argv[0] == "run":
@@ -2188,6 +2191,7 @@ def main(argv=None):
                 "  falconcore-agent run ENGINE               fim|rootcheck|logs|intel|sweep|behavior|onwrite|status\n"
                 "  falconcore-agent sinkhole status|apply    domains/IPs blocked from the console\n"
                 "  falconcore-agent firewall status|apply    host firewall policy from the console\n"
+                "  falconcore-agent reputation-server        shared, cached hash lookups for a fleet\n"
                 "  falconcore-agent quarantine list|restore  manage quarantined files\n"
                 "  falconcore-agent unenroll                 forget this device's credentials\n\n"
                 "Docs: https://github.com/Falconcore-ofc/falconcore-agent"),
