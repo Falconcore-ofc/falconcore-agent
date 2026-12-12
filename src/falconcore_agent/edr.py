@@ -147,7 +147,7 @@ class PersistenceMonitor:
                 first_seen = 0 if first_run else now
                 seen[it["id"]] = first_seen
             it["first_seen"] = first_seen
-            details = {"kind": it["kind"], "location": it["location"], "name": it["name"], "program": it["program"][:500]}
+            details = {"category": "persistence", "kind": it["kind"], "location": it["location"], "name": it["name"], "program": it["program"][:500]}
             if is_suspicious(it["program"]):
                 findings.append(Finding(
                     kind="file", rule="edr.persistence_suspicious", severity="high",
