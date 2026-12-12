@@ -10,7 +10,7 @@ encryption, antivirus, auto-updates, screen lock, password manager, firewall). R
 headless (--console / background service).
 """
 
-__version__ = "2.5.0"
+from . import __version__  # single source of truth: falconcore_agent/__init__.py
 
 DEFAULT_SERVER_URL = "https://falconcore.io"
 
@@ -54,6 +54,7 @@ try:
     from . import compliance as compliance_mod
     from .av import AVScanner, detection_findings, INSTALL_HELP as AV_INSTALL_HELP
     from .edr import PersistenceMonitor
+    from .protection import Protection
     from . import macos_heuristics
 except ImportError:  # running main.py directly
     from falconcore_agent.detection import (Finding, classify_process, classify_connection, classify_download,
@@ -64,6 +65,7 @@ except ImportError:  # running main.py directly
     from falconcore_agent import compliance as compliance_mod
     from falconcore_agent.av import AVScanner, detection_findings, INSTALL_HELP as AV_INSTALL_HELP
     from falconcore_agent.edr import PersistenceMonitor
+    from falconcore_agent.protection import Protection
     from falconcore_agent import macos_heuristics
 
 # Try to import packaging for version comparison, fallback to simple comparison
@@ -172,11 +174,10 @@ class FalconCoreAgent:
         # Antivirus (ClamAV), EDR persistence and compliance posture
         self.av_enabled = self.config.get('av_enabled', True)
         self.av_action = self.config.get('av_action', 'report')  # report | quarantine
-        self.av_interval = int(self.config.get('av_interval_minutes', 60)) * 60
-        self.av = AVScanner(os.path.join(state_dir, "av-state.json"),
-                            self.config.get('av_paths') or ['~/Downloads', '~/Desktop', '~/Documents'],
-                            max_files=int(self.config.get('av_max_files', 5000)),
-                            max_file_mb=int(self.config.get('av_max_file_mb', 100)))
+        # 2.6: ClamAV (on-write, hourly, weekly full, own signatures), threat intel / C2, sinkhole,
+        # file integrity, log analysis, rootkit checks, behavior + ransomware, reputation + ML
+        self.protection = Protection(self, state_dir, self.config)
+        self.av = self.protection.av
         self.edr_enabled = self.config.get('edr_enabled', True)
         self.persistence = PersistenceMonitor(os.path.join(state_dir, "edr-state.json"))
         self.behavior_enabled = self.config.get('behavior_enabled', True) and platform.system() == "Darwin"
@@ -1183,7 +1184,12 @@ class FalconCoreAgent:
                         continue
             names = {}
             for item in connections:
-                conn, pid, pname = item if isinstance(item, tuple) else (item, getattr(item, 'pid', None), None)
+                # psutil's connection records are namedtuples (7 fields), so isinstance(item, tuple)
+                # is true for them too; only our own (conn, pid, name) fallback triples are unpacked.
+                if type(item) is tuple and len(item) == 3:
+                    conn, pid, pname = item
+                else:
+                    conn, pid, pname = item, getattr(item, 'pid', None), None
                 if conn.status != psutil.CONN_ESTABLISHED or not conn.raddr:
                     continue
                 if pname is None and pid:
@@ -1252,7 +1258,8 @@ class FalconCoreAgent:
         return {
             'timestamp': datetime.now().isoformat(),
             'level': level,
-            'check_type': {'process': 'process_monitoring', 'network': 'network_monitoring', 'file': 'file_monitoring'}.get(f.kind, f.kind),
+            'check_type': f.details.get('category') or {'process': 'process_monitoring', 'network': 'network_monitoring',
+                                                          'file': 'file_monitoring'}.get(f.kind, f.kind),
             'message': f.title,
             'threat_score': f.score,
             'details': {**f.details, 'rule': f.rule, 'severity': f.severity},
@@ -1271,32 +1278,17 @@ class FalconCoreAgent:
         return macos_heuristics.scan(psutil, self.signatures)
 
     def run_av_scan(self, full=False):
-        """Scan files changed since the last AV scan with ClamAV and report detections."""
+        """Scan with ClamAV (files changed since the last scan, or everything with full=True)."""
         if not self.av_enabled:
             return None
-        result = self.av.scan(full=full)
-        if result["error"] and result["engine"]:
-            print(f"⚠️  ClamAV: {result['error']}")
-        hits = result["detections"]
-        if hits:
-            findings = [f for f in detection_findings(hits, result["engine"]) if not is_ignored(f, self.ignores)]
-            for f in findings:
-                if self.av_action == 'quarantine' and os.path.exists(f.details["path"]):
-                    ok, msg = self.quarantine_file(f.details["path"], {"rule": f.rule, "signature": f.details["signature"],
-                                                                       "severity": f.severity})
-                    f.details["action"] = "quarantined" if ok else f"quarantine failed: {msg}"
-                else:
-                    f.details["action"] = "reported"
-                print(f"   🦠 [{f.severity.upper()}] {f.title}")
-            new = self.state.filter_new(findings)
-            if new and not self.submit_scan_results({'new_findings': new}):
-                for f in new:
-                    self.state.seen.pop(f.key, None)
-            self.state.save()
-            self.threat_count += len(findings)
-        if result["engine"]:
-            print(f"🦠 ClamAV scanned {result['scanned']} file(s): {len(hits)} detection(s)")
-        return result
+        return self.protection.run_av(full=full, trigger="manual" if full else "scheduled")
+
+    def is_ignored(self, finding):
+        return is_ignored(finding, self.ignores)
+
+    def scan_protection(self):
+        """Behavior scoring (Linux/Windows) and live C2 check of established connections."""
+        return self.protection.scan_live()
 
     def report_posture(self, force=False):
         """Collect device compliance posture and send it to the server (hourly by default)."""
@@ -1304,6 +1296,18 @@ class FalconCoreAgent:
             return None
         posture = compliance_mod.collect_posture()
         posture["av"] = {"enabled": self.av_enabled, "action": self.av_action, "lastScan": self.av.last_result}
+        try:
+            posture["protection"] = self.protection.status()
+        except Exception as e:
+            posture["protection"] = {"error": str(e)[:200]}
+        try:  # on Linux the firewall module's nftables/iptables set is the host firewall
+            fw = self.protection.firewall.status
+            checks = posture.get("checks") or {}
+            if fw.get("state") == "applied" and fw.get("hostFirewall") and \
+                    (checks.get("firewall") or {}).get("status") != "pass":
+                checks["firewall"] = {"status": "pass", "detail": "FalconCore firewall module is enforcing the console policy"}
+        except Exception:
+            pass
         posture["agentVersion"] = __version__
         posture["hostname"] = self.hostname
         posture["username"] = self._login_user()
@@ -1373,7 +1377,7 @@ class FalconCoreAgent:
                 print(f"🔍 Starting security scan at {datetime.now():%Y-%m-%d %H:%M:%S}")
                 findings = []
                 for scanner in (self.scan_processes, self.scan_network, self.scan_files, self.scan_persistence,
-                                self.scan_behavior):
+                                self.scan_behavior, self.scan_protection):
                     try:
                         findings += scanner()
                     except Exception as e:  # one broken scanner must not stop the others
@@ -1433,9 +1437,8 @@ class FalconCoreAgent:
                     self.run_security_scan()
                     self.send_heartbeat()
                     self.retry_failed_violation_reports()
+                    self.protection.tick()  # before posture, so the first report carries engine results
                     self.report_posture()
-                    if self.av_enabled and time.time() - self.av.last_scan >= self.av_interval:
-                        self.run_av_scan()
                     
                     # Check for agent updates (respects hourly interval)
                     self.check_for_updates()
@@ -1449,11 +1452,13 @@ class FalconCoreAgent:
         
         monitor_thread = threading.Thread(target=monitor_loop, daemon=True)
         monitor_thread.start()
+        self.protection.start()
         print(f"✅ Monitoring started with {self.scan_interval}s interval")
 
     def stop_monitoring(self):
         """Stop monitoring"""
         self.running = False
+        self.protection.stop()
         self.status = "Stopped"
         print("🛑 Monitoring stopped")
 
@@ -1955,6 +1960,8 @@ def av_main(argv):
     sc = sub.add_parser("scan", help="Scan files with ClamAV (default: files changed since the last scan)")
     sc.add_argument("paths", nargs="*", help="Files or folders to scan")
     sc.add_argument("--full", action="store_true", help="Scan every file in the watched folders, not just changed ones")
+    sc.add_argument("--send", action="store_true",
+                    help="With PATHs: report the scan and any detections to the dashboard (and apply the configured AV action)")
     sub.add_parser("status", help="Show the ClamAV install and signature age")
     sub.add_parser("install-help", help="How to install ClamAV")
     ap.add_argument("--config", help="Path to agent config file")
@@ -1974,7 +1981,10 @@ def av_main(argv):
     with contextlib.redirect_stdout(io.StringIO()):
         agent = FalconCoreAgent(config_file=a.config)
     if a.paths:
-        res = agent.av.scan(paths=a.paths)
+        if a.send and agent.agent_id:
+            res = agent.protection.run_av(paths=a.paths, trigger="manual")
+        else:
+            res = agent.av.scan(paths=a.paths)
         hits = res["detections"]
         for path, sig in hits:
             print(f"🦠 {sig}: {path}")
@@ -1987,6 +1997,159 @@ def av_main(argv):
         print("ClamAV is not installed.\n\n" + AV_INSTALL_HELP)
         return 1
     return 2 if res and res["detections"] else 0
+
+
+def _quiet_agent(config=None):
+    import contextlib, io
+    with contextlib.redirect_stdout(io.StringIO()):
+        return FalconCoreAgent(config_file=config)
+
+
+def _print_findings(findings):
+    icons = {"critical": "🛑", "high": "🔴", "medium": "🟠", "low": "🟡"}
+    for f in findings:
+        print(f"{icons.get(f.severity, '•')} [{f.severity.upper()}] {f.title}")
+    if not findings:
+        print("✅ No findings.")
+
+
+def sinkhole_main(argv):
+    ap = argparse.ArgumentParser(prog="falconcore-agent sinkhole",
+                                 description="Domains and IPs blocked on this device from the falconcore.io console.")
+    ap.add_argument("cmd", nargs="?", default="status", choices=["status", "apply", "clear"])
+    ap.add_argument("--config", help="Path to agent config file (use the agent user's config when running with sudo)")
+    a = ap.parse_args(argv)
+    agent = _quiet_agent(a.config)
+    sh = agent.protection.sinkhole
+    if not sh:
+        print("Sinkhole is turned off (sinkhole_enabled: false).")
+        return 1
+    if a.cmd == "clear":
+        sh.console_rules, sh.local_rules = [], []
+        sh.apply(force=True)
+    elif agent.agent_id:
+        if not agent.protection.sync_sinkhole(apply=a.cmd == "apply", force=True):
+            print("⚠️  Could not reach the server; showing the last rules received.")
+    elif a.cmd == "apply":
+        sh.apply(force=True)
+    rules = sh.active_rules()
+    print(f"{len(rules)} rule(s)" + ("" if sh.runner.privileged else "  (no administrator rights: run with sudo to apply)"))
+    for r in rules:
+        st = sh.status.get(r["id"], {})
+        print(f"  {r['kind']:6} {r['value']:40} {st.get('state', 'pending'):16} {r.get('source')}"
+              + (f"  {st['message']}" if st.get("message") and st.get("state") != "applied" else ""))
+    return 0
+
+
+def firewall_main(argv):
+    ap = argparse.ArgumentParser(prog="falconcore-agent firewall",
+                                 description="Host firewall policy set in the falconcore.io console (Compliance modules).")
+    ap.add_argument("cmd", nargs="?", default="status", choices=["status", "apply"])
+    ap.add_argument("--config", help="Path to agent config file (use the agent user's config when running with sudo)")
+    a = ap.parse_args(argv)
+    agent = _quiet_agent(a.config)
+    pr = agent.protection
+    if agent.agent_id and not pr.sync_console(apply_firewall=a.cmd == "apply", force=True):
+        print("⚠️  Could not reach the server; showing the last policy received.")
+    fw = pr.firewall
+    p = fw.policy
+    st = fw.report()
+    print(f"Firewall module: {'on' if p['enabled'] else 'off'}"
+          + (f", inbound default {p['default_inbound']}, {len(p['rules'])} rule(s)" if p["enabled"] else "")
+          + ("" if fw.runner.privileged else "  (no administrator rights: run with sudo to apply)"))
+    print(f"State: {st.get('state')}" + (f" - {st['message']}" if st.get("message") else ""))
+    if st.get("sshGuard"):
+        print(f"Kept SSH open on port(s) {', '.join(map(str, st['sshGuard']))} so the default-deny policy can't lock you out.")
+    for r in p["rules"]:
+        rs = (st.get("rules") or {}).get(r["id"], {})
+        print(f"  {r['direction']:3} {r['action']:5} {r['protocol']:4} {','.join(r['ports']) or 'all ports':16} "
+              f"{r['remote']:20} {rs.get('state', 'pending')}")
+    for rid, why in fw.rejected.items():
+        print(f"  rejected {rid}: {why}")
+    return 0
+
+
+def run_main(argv):
+    ap = argparse.ArgumentParser(prog="falconcore-agent run",
+                                 description="Run one protection engine now and print what it finds.")
+    ap.add_argument("engine", choices=["fim", "rootcheck", "logs", "intel", "sweep", "behavior", "onwrite", "status"])
+    ap.add_argument("--send", action="store_true", help="Also report the results to the dashboard")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--config", help="Path to agent config file")
+    a = ap.parse_args(argv)
+    agent = _quiet_agent(a.config)
+    pr = agent.protection
+    import psutil as _ps
+    findings, rec = [], None
+    if a.engine == "status":
+        print(json.dumps(pr.status(), indent=2, default=str))
+        return 0
+    if a.engine == "fim":
+        findings, rec = pr.fim.run()
+    elif a.engine == "rootcheck":
+        from . import rootcheck as rc
+        findings, rec = rc.run_all()
+    elif a.engine == "logs":
+        findings, _, rec = pr.logs.run()
+    elif a.engine == "intel":
+        rec = pr.intel.refresh_feeds()
+        print(f"{len(pr.intel.list)} blocklist entries")
+    elif a.engine == "sweep":
+        from .threatintel import network_table_observations
+        obs = network_table_observations(_ps)
+        findings = pr.intel.check_addresses(obs, "manual-sweep")
+        print(f"Checked {len(obs)} addresses against {len(pr.intel.list)} blocklist entries")
+    elif a.engine == "behavior":
+        findings = pr.scan_live()
+    elif a.engine == "onwrite":
+        pr.onwrite_since = time.time() - 3600
+        findings = pr.watch_once()
+    if rec:
+        print(f"{rec.get('kind')}: scanned {rec.get('scanned')}, {rec.get('detections')} change(s)/detection(s)"
+              + (f", error: {rec['error']}" if rec.get("error") else ""))
+    if a.json:
+        print(json.dumps([f.to_dict() for f in findings], indent=2, default=str))
+    else:
+        _print_findings(findings)
+    if a.send:
+        pr.report(findings)
+        if rec:
+            pr.record(rec)
+    return 2 if any(f.severity in ("high", "critical") for f in findings) else 0
+
+
+def file_main(argv):
+    ap = argparse.ArgumentParser(prog="falconcore-agent file",
+                                 description="Check files: ClamAV, reputation (hash lookups only) and the ML model.")
+    ap.add_argument("paths", nargs="+")
+    ap.add_argument("--offline", action="store_true", help="No hash lookups")
+    ap.add_argument("--config", help="Path to agent config file")
+    a = ap.parse_args(argv)
+    agent = _quiet_agent(a.config)
+    pr = agent.protection
+    from . import ml as ml_mod
+    mdl = ml_mod.model()
+    thr = float(agent.config.get("ml_threshold") or (mdl.threshold if mdl else 0.5))
+    clam = pr.av.scan(paths=a.paths, trigger="manual")
+    hits = {p: s for p, s in clam["detections"]}
+    worst = 0
+    for p in a.paths:
+        p = os.path.expanduser(p)
+        if os.path.isdir(p):
+            print(f"{p}: folder (ClamAV only)")
+            continue
+        prob = ml_mod.score_file(p, mdl) if mdl else None
+        rep = pr.reputation or __import__("falconcore_agent.reputation", fromlist=["Reputation"]).Reputation(os.devnull, circl=False)
+        f, info = rep.assess(p, clamav_hit=hits.get(p), ml_prob=prob, ml_threshold=thr, lookup=not a.offline)
+        if pr.reputation:
+            pr.reputation.save()
+        info = info or {}
+        verdict = (info.get("reputation") or {}).get("verdict", "unknown")
+        print(f"{p}\n  sha256      {info.get('sha256')}\n  ClamAV      {hits.get(p) or ('clean' if clam['engine'] else 'not installed')}"
+              f"\n  ML model    {'%.1f%% malicious (threshold %.1f%%)' % (prob * 100, thr * 100) if prob is not None else 'no model'}"
+              f"\n  reputation  {verdict}\n  risk score  {info.get('score', 0)}/100" + (f"  ({', '.join(info.get('signals') or [])})" if info.get('signals') else ""))
+        worst = max(worst, info.get("score", 0))
+    return 2 if worst >= 60 else 0
 
 
 def main(argv=None):
@@ -2004,6 +2167,14 @@ def main(argv=None):
         sys.exit(compliance_main(argv[1:]))
     if argv and argv[0] == "av":
         sys.exit(av_main(argv[1:]))
+    if argv and argv[0] == "sinkhole":
+        sys.exit(sinkhole_main(argv[1:]))
+    if argv and argv[0] == "firewall":
+        sys.exit(firewall_main(argv[1:]))
+    if argv and argv[0] == "run":
+        sys.exit(run_main(argv[1:]))
+    if argv and argv[0] == "file":
+        sys.exit(file_main(argv[1:]))
 
     parser = argparse.ArgumentParser(
         prog="falconcore-agent",
@@ -2013,6 +2184,10 @@ def main(argv=None):
                 "  falconcore-agent service install          start in the background at login\n"
                 "  falconcore-agent compliance [--send]      disk encryption, AV, updates, screen lock, ...\n"
                 "  falconcore-agent av scan [PATH...|--full] scan with ClamAV\n"
+                "  falconcore-agent file PATH...             ClamAV + reputation + ML verdict for files\n"
+                "  falconcore-agent run ENGINE               fim|rootcheck|logs|intel|sweep|behavior|onwrite|status\n"
+                "  falconcore-agent sinkhole status|apply    domains/IPs blocked from the console\n"
+                "  falconcore-agent firewall status|apply    host firewall policy from the console\n"
                 "  falconcore-agent quarantine list|restore  manage quarantined files\n"
                 "  falconcore-agent unenroll                 forget this device's credentials\n\n"
                 "Docs: https://github.com/Falconcore-ofc/falconcore-agent"),

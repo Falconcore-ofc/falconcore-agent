@@ -295,7 +295,7 @@ def process_finding(pid, name, exe, cmdline, parent_name, score, signals, sig=No
         kind="process", rule="macos.behavior", severity=sev,
         title=f"Suspicious program {name} (risk {score}/100): {why}",
         key=f"macos.behavior:{(exe or name or '').lower()}",
-        details={"pid": pid, "name": name, "exe": exe, "parent": parent_name, "score": score, "signals": signals,
+        details={"category": "behavior", "pid": pid, "name": name, "exe": exe, "parent": parent_name, "score": score, "signals": signals,
                  "cmdline": (" ".join(cmdline) if isinstance(cmdline, (list, tuple)) else (cmdline or ""))[:300],
                  "team_id": (sig or {}).get("team_id"), "authority": (sig or {}).get("authority")},
     )

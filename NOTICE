@@ -1,0 +1,24 @@
+falconcore-agent
+Copyright (c) Modern Logic Labs. Licensed under the MIT License (see LICENSE).
+
+The file-scoring models bundled in src/falconcore_agent/model/ were trained by
+Modern Logic Labs on the EMBER2024 dataset. The feature extraction in
+src/falconcore_agent/ml.py and src/falconcore_agent/ml_pe.py ports the EMBER2024
+("thrember") feature set, and model/pefile_warnings.txt is copied from it.
+Changes: pure-Python re-implementation (including scikit-learn's FeatureHasher
+via MurmurHash3), and the Authenticode feature group is left out.
+
+  EMBER2024 - A Benchmark Dataset for Holistic Evaluation of Malware Classifiers
+  https://github.com/FutureComputing4AI/EMBER2024
+  https://huggingface.co/datasets/joyce8/EMBER2024
+  Licensed under the Apache License, Version 2.0
+  (http://www.apache.org/licenses/LICENSE-2.0)
+
+PE files are parsed with pefile (https://github.com/erocarrera/pefile, MIT License).
+
+No code or model from any commercial antivirus product is used.
+
+Threat-intelligence feeds are downloaded at run time from their publishers
+and are not redistributed with this package: abuse.ch Feodo Tracker (CC0),
+Emerging Threats compromised IPs (Proofpoint, free for use) and the Spamhaus
+DROP list (free for use under Spamhaus' terms).

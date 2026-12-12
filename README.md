@@ -5,9 +5,19 @@
 [![Tests](https://github.com/Falconcore-ofc/falconcore-agent/actions/workflows/tests.yml/badge.svg)](https://github.com/Falconcore-ofc/falconcore-agent/actions/workflows/tests.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](https://github.com/Falconcore-ofc/falconcore-agent/blob/main/LICENSE)
 
-A lightweight endpoint security agent for **macOS, Windows and Linux**. It looks for crypto-miners, keyloggers, connections to backdoor/C2 ports and risky downloads. It also enforces file-hash DLP rules, and reports new findings to a [FalconCore](https://falconcore.io) dashboard that you share with your team.
+A lightweight endpoint protection agent for **macOS, Windows and Linux**. It provides:
 
-It runs as a system tray app, headless in a terminal, or as a background service that starts at login. No administrator rights are needed.
+- ClamAV antivirus with on-write and scheduled scans.
+- Behavior and ransomware detection.
+- File reputation (hash lookups only) and a local ML file model.
+- Detection of callbacks to known command-and-control (C2) servers.
+- DNS and IP sinkholing driven from the console.
+- Host intrusion detection in the style of OSSEC: file integrity, log analysis and rootkit checks.
+- Device compliance and file-hash DLP.
+
+It reports findings and a record of every scan to a [FalconCore](https://falconcore.io) dashboard that you share with your team.
+
+It runs as a system tray app, headless in a terminal, or as a background service that starts at login. Detection needs no administrator rights. Sinkholing, which changes the hosts file and firewall, does.
 
 Built by [Modern Logic Labs](https://modernlogiclabs.com). Source: [github.com/Falconcore-ofc/falconcore-agent](https://github.com/Falconcore-ofc/falconcore-agent)
 
@@ -50,6 +60,36 @@ The agent scans every 5 minutes by default. It sends a finding to your dashboard
 | **macOS behavior** | Every running program gets a 0–100 risk score from independent signals: unsigned, ad-hoc or broken code signature; downloaded and not notarized; running from temp, Downloads, a hidden folder or a disk image; program file deleted while running; started by Word, Preview, a browser or Mail; reverse-shell, `curl … \| sh` or encoded command lines; fake AppleScript password prompts (the Atomic/AMOS stealer trick); keychain dumping; known macOS malware family names. Reported at 40+ | Medium–Critical |
 | **Autostart (EDR)** | LaunchAgents/LaunchDaemons, systemd units, autostart entries, crontabs, Windows Run keys and Startup folders. The first scan records a baseline; new items are reported after that, and any item that runs a program from a temp, Downloads or hidden folder is reported right away | Medium–High |
 
+### Protection engines (2.6+)
+
+Each engine runs on its own schedule, sends its detections as findings and sends a scan record (what ran, when, how long, how much it covered, what it found) to the device page on falconcore.io.
+
+| Engine | What it does | When |
+|---|---|---|
+| **ClamAV, on write** | Scans new or changed files in the watched folders shortly after they're written | Every 60 s with `clamd`, every 5 min without |
+| **ClamAV, scheduled** | Scans files changed since the last scan; a full scan covers your whole home folder | Hourly; full scan weekly |
+| **Signatures** | Keeps the agent's own ClamAV database current with `freshclam` (no admin rights needed) | Every 6 h |
+| **Behavior** (Linux, Windows; macOS has its own engine above) | Scores processes for reverse shells, download-and-run, encoded PowerShell, LOLBin downloads, shadow-copy deletion, log clearing, credential dumping, Defender tampering, deleted or in-memory executables, shells started by Office or PDF readers | Every scan |
+| **Ransomware** | Flags bursts of rewrites with encrypted-looking contents, mass renames to ransomware extensions and ransom notes. It names the processes writing the most and can pause them (`ransomware_action: "suspend"`) | Continuous, with the on-write watcher |
+| **File reputation** | Static checks (double extension, packed, macro, dropper script, disk image or shortcut) plus SHA-256 lookups in CIRCL hashlookup, MalwareBazaar and VirusTotal. **Only hashes are sent; files are never uploaded.** | New executables, scripts, Office files, disk images |
+| **ML file scoring** | A local gradient-boosted model trained on the public [EMBER2024](https://github.com/FutureComputing4AI/EMBER2024) dataset (2.1 million files). It scores Windows executables (including .NET), Linux ELF binaries and PDFs, the formats it was trained on. Test AUC is 0.992, and it catches 88% of malware at a 1% false-positive rate. It adds to the reputation score but never quarantines on its own | Same files as reputation |
+| **C2 callbacks** | Checks every connection against Feodo Tracker, Emerging Threats compromised IPs and Spamhaus DROP | Lists refreshed daily; connections every scan |
+| **Network-table sweep** | Checks sockets in all states, the ARP/neighbour cache, routes, the hosts file and the Windows DNS cache against the same lists | Daily |
+| **File integrity** | Watches the SHA-256, size, mode and owner of system configuration (`/etc`, SSH, sudoers, systemd, LaunchDaemons, hosts, cron) and your shell profiles | Hourly |
+| **Log analysis** | SSH brute force, new SSH logins, sudo/su failures and refusals, new accounts, users added to admin groups. Reads auth.log, secure or journald on Linux; the unified log on macOS; the Security event log on Windows | Every 5 min (30 on macOS) |
+| **Rootkit checks** | Known rootkit files, `ld.so.preload`, extra UID 0 accounts, hidden processes, promiscuous interfaces, files hidden in `/dev`, SUID files in temp, world-writable `/etc` files, hosts-file redirects of security sites, `DYLD_INSERT_LIBRARIES` | Every 12 h |
+| **Sinkhole and DNS control** | Applies the domains and IPs you sinkhole in the console. Domains go to 0.0.0.0 in a managed hosts-file block; IPs are dropped by nftables or iptables, a pf anchor on macOS, or Windows Firewall. It reports back whether each rule is applied | Every 5 min |
+| **Active response** (opt-in) | Blocks an address that brute-forces SSH, for `block_minutes` | When log analysis sees one |
+| **Firewall module** | Turns the host firewall on and enforces the allow/deny port rules set in the console. Uses the macOS application firewall plus a pf anchor, nftables or iptables on Linux, and Windows Defender Firewall. SSH stays open under default-deny, and rules that would block HTTPS to everything are refused | Every 15 min, re-applied every 6 h |
+
+Sinkholing changes the hosts file and firewall, so it needs root or Administrator. Run the agent as root, allow it passwordless `sudo`, or run `sudo falconcore-agent sinkhole apply` after adding rules. An agent running as a normal user reports each rule as *needs admin rights*. Loopback, link-local and very wide ranges, and falconcore.io itself, are always refused.
+
+### Compliance modules (PCI DSS, SOC 2, ISO 27001)
+
+When an organization turns on a compliance module on falconcore.io, every enrolled device switches on what that framework needs, checking every 15 minutes. PCI DSS, for example, needs antivirus with signatures updated every 6 hours, file integrity monitoring at least daily, log analysis every 15 minutes, rootkit checks, C&C detection, ransomware protection and the firewall module.
+
+Modules only tighten a device's settings: they can switch an engine on or shorten an interval, never switch one off. A device whose config sets `"console_managed": false` ignores them. The console shows each framework's controls with live evidence from your devices and your approved policies, and drafts the policies each framework needs.
+
 ### Device compliance
 
 `falconcore-agent compliance` checks the device settings that SOC 2 and ISO 27001 audits (and tools like Drata) ask about, and the agent sends them to your dashboard hourly:
@@ -68,8 +108,8 @@ A device is **compliant** when disk encryption, antivirus, auto-updates, screen 
 
 ### What it does not do
 
-- It does not ship its own signature engine: antivirus scanning uses the ClamAV you install (`falconcore-agent av install-help`). Without ClamAV, the antivirus scan is skipped and the compliance check reports that.
-- It doesn't watch files or processes in real time. Checks run on the scan interval, so a program that starts and exits between scans can be missed. Commercial macOS EDRs get a live event stream from Apple's Endpoint Security framework, which requires a system extension with an Apple-granted entitlement; this agent runs as a normal user process.
+- It does not ship its own signature engine: antivirus scanning uses the ClamAV you install (`falconcore-agent av install-help`). The agent keeps its own signature copy up to date. Without ClamAV, antivirus scanning is skipped, while reputation, ML and behavior checks still run, and the compliance check reports it.
+- It isn't a kernel-level EDR. The on-write watcher scans files within about a minute, but processes are checked on the scan interval, so a program that starts and exits between scans can be missed. Commercial EDRs get a live event stream from the kernel (Apple's Endpoint Security framework, Windows ETW and minifilters, eBPF on Linux), which needs a signed system extension or a driver. This agent runs as a normal process.
 - It doesn't scan memory.
 - On macOS without root, the network check only covers connections from your own user's processes.
 
@@ -114,6 +154,13 @@ falconcore-agent compliance [--json]    disk encryption, AV, updates, screen loc
 falconcore-agent compliance --send      ...and send it to your dashboard now (exit code 3 if not compliant)
 falconcore-agent av status              ClamAV version and signature age
 falconcore-agent av scan [PATH...]      scan paths, or files changed since the last scan (--full: everything)
+falconcore-agent av scan PATH --send    ...and report it to your dashboard
+falconcore-agent file PATH...           ClamAV + reputation + ML verdict (--offline: no hash lookups)
+falconcore-agent run ENGINE [--send]    run one engine now: fim, rootcheck, logs, intel, sweep, behavior, onwrite, status
+falconcore-agent sinkhole status        console sinkhole rules and whether each is applied here
+sudo falconcore-agent sinkhole apply --config ~/.config/falconcore/agent.json
+                                        apply them (needs admin rights)
+falconcore-agent sinkhole clear         remove the hosts-file block and firewall rules
 falconcore-agent av install-help        how to install ClamAV
 falconcore-agent service install        start in the background at login
 falconcore-agent service uninstall
@@ -158,6 +205,19 @@ The config file is created on first run:
   "behavior_enabled": true,
   "posture_interval_minutes": 60,
 
+  "av_onwrite_seconds": 60,
+  "av_full_scan_days": 7,
+  "av_update_hours": 6,
+  "virustotal_api_key": "",
+  "abusech_auth_key": "",
+  "circl_lookup": true,
+  "ml_enabled": true,
+  "ransomware_action": "report",
+  "fim_paths": null,
+  "ssh_bruteforce_threshold": 10,
+  "sinkhole_enabled": true,
+  "active_response": {"enabled": false, "block_minutes": 60},
+
   "ignore_rules": ["file.risky_download"],
   "ignore_processes": ["my-test-miner"],
   "ignore_paths": ["~/Projects/malware-lab"],
@@ -175,6 +235,18 @@ The config file is created on first run:
 | `av_interval_minutes`, `av_paths`, `av_max_files`, `av_max_file_mb` | How often and what ClamAV scans (default hourly, up to 5,000 changed files of up to 100 MB). |
 | `edr_enabled`, `behavior_enabled` | Autostart monitoring and the macOS behavior engine. |
 | `posture_interval_minutes` | How often compliance posture is sent (default 60). |
+| `av_onwrite_seconds`, `av_onwrite_noclamd_seconds` | How soon new files are scanned (60 s with `clamd`, 300 s without). |
+| `av_full_scan_days`, `av_full_paths` | Full scan interval (7 days) and folders (`["~"]`). |
+| `av_update_hours`, `av_own_signatures` | Signature update interval, and whether the agent keeps its own ClamAV database (default true). |
+| `virustotal_api_key`, `abusech_auth_key`, `circl_lookup` | Hash reputation sources. VirusTotal and MalwareBazaar need a free API key; CIRCL needs none. Only SHA-256 hashes are sent. |
+| `ml_enabled`, `ml_threshold` | Local ML file scoring and the probability that counts as malicious (default: the model's own threshold, set at 1% false positives on the test set). |
+| `ransomware_enabled`, `ransomware_action` | `report` (default) or `suspend` the processes writing the most. |
+| `threat_intel_enabled`, `threat_intel_refresh_hours`, `threat_intel_sweep_hours`, `threat_intel_feeds` | C2 blocklists, how often to refresh them and sweep network tables (24 h each), and extra feeds as `[{"name", "label", "url", "severity"}]`. |
+| `fim_enabled`, `fim_paths`, `fim_interval_hours`, `fim_ignore` | File integrity monitoring. `fim_paths: null` uses the per-OS defaults. |
+| `logwatch_enabled`, `logwatch_interval_minutes`, `ssh_bruteforce_threshold` | Log analysis. |
+| `rootcheck_enabled`, `rootcheck_interval_hours` | Rootkit checks (12 h). |
+| `sinkhole_enabled` | Apply console sinkhole rules on this device. |
+| `active_response` | `{"enabled": true, "block_minutes": 60}` blocks SSH brute-force sources. |
 | `ignore_rules` | Rule ids to silence: `process.miner_name`, `process.miner_cmdline`, `process.keylogger_name`, `process.runs_from_temp`, `network.suspicious_port`, `file.risky_download`, `dlp.file_hash`, `av.malware`, `macos.behavior`, `edr.persistence_new`, `edr.persistence_suspicious`. |
 | `ignore_processes` | Process names to silence (case-insensitive). |
 | `ignore_paths` | Files or folders to silence, for both file findings and programs running from them. |
@@ -192,9 +264,15 @@ The agent only talks to your FalconCore server (`https://falconcore.io` unless y
 | After every scan | Status text, number of active findings, time of the last scan |
 | New findings | Rule, severity and a one-line message, plus details: process name, path and PID; remote IP and port; file path, SHA-256 and size |
 | DLP violations | Rule, file path and name, SHA-256, action taken, local username |
-| Hourly | A request for your organization's DLP rules |
+| Hourly | A request for your organization's DLP rules, and the compliance posture with each protection engine's status |
+| After each engine run | A scan record: engine, start and finish time, items covered, number of detections, error (and up to 50 detection paths) |
+| Every 5 minutes | A request for sinkhole rules, with whether each one is applied on this device |
 
 The agent **never uploads file contents**. Its only other outbound requests are:
+
+- Threat-intelligence lists downloaded daily from `feodotracker.abuse.ch`, `rules.emergingthreats.net` and `www.spamhaus.org`. These are plain downloads that send nothing about you.
+- SHA-256 hashes of new executables, scripts and documents, sent to `hashlookup.circl.lu`. If you add API keys, they also go to `mb-api.abuse.ch` and `www.virustotal.com`. Turn this off with `"reputation_enabled": false`.
+- ClamAV signature updates from `database.clamav.net` through `freshclam`.
 
 - An hourly version check to `pypi.org`. Updates are installed only when you choose **Install update** in the tray, which pins the exact new version with pip.
 - If you opt in with `FALCONCORE_TRACING=1`, OpenTelemetry traces sent to *your own* collector, not to FalconCore (see below).
@@ -247,4 +325,4 @@ The detection rules in `src/falconcore_agent/detection.py` are pure functions, s
 
 ## License
 
-MIT. See [LICENSE](https://github.com/Falconcore-ofc/falconcore-agent/blob/main/LICENSE).
+MIT. The bundled file-scoring model was trained on EMBER2024 (Apache-2.0); see [NOTICE](https://github.com/Falconcore-ofc/falconcore-agent/blob/main/NOTICE). See [LICENSE](https://github.com/Falconcore-ofc/falconcore-agent/blob/main/LICENSE).
